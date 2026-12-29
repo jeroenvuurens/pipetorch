@@ -393,7 +393,7 @@ class Trainer:
                         debug=debug, silent=silent,
                         post_forward=post_forward, lr=lr, cycle=cycle, report=None,
                         save_lowest=save_lowest, save_highest=save_highest, pbar=pbar, label=label, 
-                        batch_to_X=batch_to_X, batch_to_y=batch_to_y, annotation=annotation)
+                        annotation=annotation)
 
     @classmethod
     def multi(cls, models, 
@@ -694,6 +694,8 @@ class Trainer:
             return self._device
         
     def _get_first_gpu(self):
+        if not torch.cuda.is_available():
+            return None
         try:
             import GPUtil
         except:
@@ -1579,7 +1581,8 @@ class Trainer:
             validmetric = None
             validloss = None
 
-        model = { k: v.cpu() for k, v in self.model.state_dict().items() }
+        # clone: .cpu() does not copy tensors that are already on the CPU
+        model = { k: v.detach().cpu().clone() for k, v in self.model.state_dict().items() }
         opt = self.optimizer.state_dict() if optim else None
         return {'model_params': self._model_params(),
                 'model': model,
@@ -2090,7 +2093,7 @@ class Trainer:
         ys = [None] * self.databunch.folds
         ypreds = [None] * self.databunch.folds
         n = [ 0 ] * self.databunch.folds
-        losses = [ np.Inf ] * self.databunch.folds
+        losses = [ np.inf ] * self.databunch.folds
         tq = tqdm(total=self.databunch.folds * repeat)
         for j in range(repeat):
             for i, data in enumerate(self.databunch.iter_folds()):
@@ -2868,6 +2871,10 @@ class BatchManager:
         self.all = lead.alltrainers
         self.expected_memory_needed = expected_memory_needed
         self.expected_load = expected_load
+        # without a GPU there is nothing to assign, every trainer uses the same batch on the CPU
+        self.use_gpu = any(t.device.type != 'cpu' for t in self.all)
+        if not self.use_gpu:
+            return
         self.reset_gpus()
         self.assign_devices()
 
@@ -2979,6 +2986,8 @@ class BatchManager:
         self._batch_gpu = {}
 
     def get_batch_gpu(self, trainer):
+        if not self.use_gpu:
+            return [*self.X, self.y]
         gpu = trainer.device.index
         try:
             return self._batch_gpu[gpu]

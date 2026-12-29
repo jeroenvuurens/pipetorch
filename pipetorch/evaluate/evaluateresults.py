@@ -43,7 +43,7 @@ class EvaluatorResults(pd.DataFrame):
     def _add(self, row):
         for c in row.columns:
             if c not in self.columns:
-                self.insert(len(self.columns), c, np.NaN)
+                self.insert(len(self.columns), c, np.nan)
         r = pd.concat([self, row], sort=True, ignore_index=True)
         #r = self.append(row, sort=True, ignore_index=True)
         r.evaluator = self.evaluator

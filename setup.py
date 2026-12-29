@@ -1,5 +1,10 @@
 from setuptools import setup, find_packages
-from pipetorch import __version__
+from pathlib import Path
+
+# read the version without importing pipetorch, which needs torch to be installed
+namespace = {}
+exec((Path(__file__).parent / 'pipetorch' / 'version.py').read_text(), namespace)
+__version__ = namespace['__version__']
 
 assert 'a' in __version__, "should be a alpha version"
 
@@ -27,7 +32,12 @@ setup(
      url="https://github.com/jeroenvuurens/pipetorch",
      #download_url="https://github.com/jeroenvuurens/pipetorch/archive/refs/tags/v0.1a.tar.gz",
      keywords=['PyTorch', 'SKLearn', 'Machine Learning', 'Neural Network', 'Predictive Analytics'],
-     install_requires=['torch', 'torchvision', 'numpy', 'scikit-learn', 'matplotlib', 'pandas', 'tqdm', 'iterative-stratification', 'seaborn'],
+     install_requires=['torch<2.16', 'torchvision', 'numpy', 'scikit-learn', 'matplotlib', 'pandas', 'tqdm', 'iterative-stratification', 'seaborn', 'torcheval'],
+     extras_require={
+         'tune': ['optuna'],
+         'gpu': ['GPUtil'],
+         'test': ['pytest'],
+     },
      classifiers=alpha
  )
 

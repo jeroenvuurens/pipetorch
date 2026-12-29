@@ -567,7 +567,7 @@ class _DSet:
         assert len(y_pred) == sum(indices), f'The number of predictions ({len(y_pred)}) does not match the number of samples ({len(indices)})'
         r = copy.deepcopy(self)
         columns = [r.columns.get_loc(c) for c in self._columny]
-        #r.iloc[indices, columns] = np.NaN
+        #r.iloc[indices, columns] = np.nan
         r.iloc[indices, columns] = to_numpy(y_pred)
         return r
     
@@ -740,14 +740,14 @@ class _DSet:
 
             for c in columns:
                 if c not in self._df.columns:
-                    self._df[c] = np.NaN
+                    self._df[c] = np.nan
         #columns = [self._df.columns.get_loc(c) for c in columns]
             self._df.loc[ dfindices, columns ] = values
             self._df._columns_changed()
         else:
             r = copy.deepcopy(self)
             for c in columns:
-                r[c] = np.NaN
+                r[c] = np.nan
             #columns = [r.columns.get_loc(c) for c in columns]
             r.loc[ indices, columns] = values
             return r

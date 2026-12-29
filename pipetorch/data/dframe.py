@@ -237,7 +237,7 @@ class _DFrame:
                     s = sorted(s)
                 self.dict = defaultdict(lambda:0, { v:(i) for i, v in enumerate(s) })
                 self.inverse_dict = { (i):v for i, v in enumerate(s) }
-                self.inverse_dict[0] = np.NaN
+                self.inverse_dict[0] = np.nan
             
             def transform(self, X):
                 return X.map(self.dict)
@@ -939,7 +939,7 @@ class _DFrame:
         r = self.copy()
         if columns is None:
             columns = [ c + '_pred' for c in self._columny ]
-        r[columns] = np.NaN
+        r[columns] = np.nan
         r.loc[r.index[indices], columns] = df_y.values
         r = self._dframe(r)
         r._cached_changed = True
@@ -1314,8 +1314,8 @@ class _DFrame:
             vector: bool (None)
                 By default, y will be prepared as a 1d vector and y_tensor as an (n, 1) matrix
                 because most SKLearn algorithmms prefer vector and for PyTorch (n, 1) matrices 
-                are used more often. Setting vector=False causes both y and y_tensor to return 1d shapes
-                and vector=True causes both y and y_tensor to return (n, 1) shapes.
+                are used more often. Setting vector=True causes both y and y_tensor to return 1d shapes
+                and vector=False causes both y and y_tensor to return (n, 1) shapes.
         
         Returns: DFrame 
         """
@@ -1730,7 +1730,8 @@ class DFrame(pd.DataFrame, _DFrame):
         self.fillna = self._catch_change_inplace_f(self.fillna)
         self.interpolate = self._catch_change_inplace_f(self.interpolate)
         self.mask = self._catch_change_inplace_f(self.mask)
-        self.pad = self._catch_change_inplace_f(self.pad)
+        if hasattr(pd.DataFrame, 'pad'):  # removed in pandas 2.0
+            self.pad = self._catch_change_inplace_f(self.pad)
         self.query = self._catch_change_inplace_f(self.query)
         self.replace = self._catch_change_inplace_f(self.replace)
         self.reset_index = self._catch_change_inplace_f(self.reset_index)

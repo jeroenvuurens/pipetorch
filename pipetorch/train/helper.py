@@ -283,7 +283,7 @@ def scatter(x, colors):
 
     f = plt.figure(figsize=(8, 8))
     ax = plt.subplot(aspect='equal')
-    sc = ax.scatter(x[:,0], x[:,1], lw=0, s=40, c=palette[colors.astype(np.int)])
+    sc = ax.scatter(x[:,0], x[:,1], lw=0, s=40, c=palette[colors.astype(int)])
     plt.xlim(-25, 25)
     plt.ylim(-25, 25)
     ax.axis('off')
