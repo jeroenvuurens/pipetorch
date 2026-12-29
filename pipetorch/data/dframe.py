@@ -13,7 +13,7 @@ import warnings
 import linecache
 from ..evaluate.evaluate import Evaluator
 from .helper import read_from_package, read_from_function
-from .kagglereader import Kaggle
+from .kagglereader import KaggleDataset
 from .databunch import Databunch
 from .dset import DSet
 from pandas.core.groupby.generic import DataFrameGroupBy, SeriesGroupBy
@@ -235,8 +235,8 @@ class _DFrame:
                 s = X.unique()
                 if sort:
                     s = sorted(s)
-                self.dict = defaultdict(lambda:0, { v:(i+1) for i, v in enumerate(s) })
-                self.inverse_dict = { (i+1):v for i, v in enumerate(s) }
+                self.dict = defaultdict(lambda:0, { v:(i) for i, v in enumerate(s) })
+                self.inverse_dict = { (i):v for i, v in enumerate(s) }
                 self.inverse_dict[0] = np.NaN
             
             def transform(self, X):
@@ -712,7 +712,7 @@ class _DFrame:
                                collate=collate, balance=balance)
         return db.train_dl, db.test_dl, db.valid_dl
     
-    def _evaluator(self, *metrics):
+    def _create_evaluator(self, *metrics):
         """
         Creates a PipeTorch Evaluator, that can be used to visualize the data, the results
         of a model or cache learning/validation diagnostics. Since datasets are often
@@ -729,29 +729,59 @@ class _DFrame:
         
         returns: Evaluator
         """
-        return Evaluator(self, *metrics)
+        return Evaluator.from_metrics(self, *metrics)
    
     def evaluator(self, *metrics):
         try:
             if self._pt_evaluator.metrics == metrics:
                 return self._pt_evaluator
         except: pass
-        self._pt_evaluator = self._evaluator(*metrics)
+        self._pt_evaluator = self._create_evaluator(*metrics)
         return self._pt_evaluator
 
-    def from_numpy(self, x):
-        if x.shape[1] == len(self._columnx) + len(self._columny):
-            y = x[:,-len(self._columny):]
-            x = x[:,:-len(self._columny)]
-        elif x.shape[1] == len(self._columnx):
-            y = np.zeros((len(x), len(self._columny)))
+    def from_numpy(self, x, y=None):
+        """
+        Create a dataset from Numpy arrays
+        
+        Args:
+            x: Numpy Array
+                containing either only the feature vectors X, or combining X and y
+            y: Numpy Array (None)
+                if present, these will contain the labels
+                
+        Returns: DSet
+        """
+        import torch
+        
+        if y is not None:
+            assert x.shape[1] == len(self._columnx) and y.shape[1] == len(self._columny), 'the columns of x and y must match the configured number of columns in de DFrame'     
+            if len(y.shape) == 1:
+                y = y.reshape((len(y), len(self._columny)))
         else:
-            raise ValueError('x must either have as many columns in x or the entire df')
-        series = [ pd.Series(s.reshape(-1), name=c) for s, c in zip(x.T, self._columnx)]
-        series.extend([ pd.Series(s.reshape(-1), name=c) for s, c in zip(y.T, self._columny) ] )
+            if x.shape[1] == len(self._columnx) + len(self._columny):
+                y = x[:,-len(self._columny):]
+                x = x[:,:-len(self._columny)]
+            elif x.shape[1] == len(self._columnx):
+                y = np.zeros((len(x), len(self._columny)))
+            else:
+                raise ValueError('x must either have as many columns in x or the entire df')
+        if len(x.shape) == 1:
+            x = x.T
+        if type(x) == torch.Tensor:
+            x = x.numpy()
+        elif isinstance(x, (pd.Series, pd.DataFrame)):
+            x = x.to_numpy()
+        if len(y.shape) == 1:
+            y = y.T
+        if type(y) == torch.Tensor:
+            y = y.numpy()
+        elif isinstance(y, (pd.Series, pd.DataFrame)):
+            y = y.to_numpy()
+        series = [ pd.Series(x[:,i], name=s) for i, s in enumerate(self._columnx)]
+        series.extend([ pd.Series(y[:,i], name=s) for i, s in enumerate(self._columny) ] )
         df = pd.concat(series, axis=1)
         return self._dset(df)
-    
+       
     def from_list(self, x):
         return self.from_numpy(np.array(x))
     
@@ -849,7 +879,7 @@ class _DFrame:
         return self.test.y
     
     def loss_surface(self, model, loss, **kwargs):
-        self._evaluator(loss).loss_surface(model, loss, **kwargs)
+        self._create_evaluator(loss).loss_surface(model, loss, **kwargs)
     
     def inverse_scale_y(self, y):
         """
@@ -982,7 +1012,7 @@ class _DFrame:
         return df
         
     def plot_boundary(self, predict):
-        self._evaluator().plot_boundary(predict)
+        self._create_evaluator().plot_boundary(predict)
 
     def balance(self, weights=True):
         """
@@ -1148,6 +1178,8 @@ class _DFrame:
         Returns: DFrame 
         """
         r = self.copy(deep=False)
+        assert test_size is None or self._pt_test_indices is None, 'A fixed test set was given, therefore you cannot use test_size'
+        
         r._change('_pt_valid_size', valid_size)
         r._change('_pt_test_size', test_size)
         r._change('_pt_split_shuffle', shuffle)
@@ -1607,27 +1639,6 @@ class _DFrame:
         df["Values"] = value_col
         return df
 
-    def study(self, *target, evaluator=None, **kwargs):
-        """
-        On a DFrame that is configured for n-fold cross validation (df.folds(n)), this function iterates
-        over the trials, fitting an SKLearn model and storing the targets for the train, valid and test subsets.
-        
-        Arguments:
-            target: callable
-                one or more functions that return an evaluation metrics when called with
-                target(y_true, y_predict)
-            evaluator: Evaluator (None)
-                when provided, the results are added to this evaluator, otherwise
-                the evaluator of this DFrame is reset and a new one is used.
-        """
-        if evaluator is None:
-            try:
-                del self._pt_evaluator
-            except: pass
-            evaluator = self.evaluator(*target)
-        study = evaluator.study(**kwargs)
-        return study
-
 class DFrame(pd.DataFrame, _DFrame):
     _metadata = _DFrame._metadata
     _internal_names = _DFrame._internal_names
@@ -1738,7 +1749,6 @@ class DFrame(pd.DataFrame, _DFrame):
             warnings.warn("Using dropna on a dataset with a fixed test set " +
                     "which is probably a bad idea since this removes test data.",
                     RuntimeWarning,
-                    stacklevel=find_stack_level(),
                 )
         self.__changed_inplace(**kwargs)
         return pd.DataFrame.dropna(self, **kwargs)
@@ -1764,7 +1774,7 @@ class DFrame(pd.DataFrame, _DFrame):
         """
         Reads a DFrame from a Kaggle dataset. The downloaded dataset is automatically stored so that the next time
         it is read from file rather than downloaded. See `read_csv`. The dataset is stored by default in a folder
-        with the dataset name in `~/.pipetorchuser`.
+        with the dataset name in `~/notebooks/datasets`.
 
         If the dataset is not cached, this functions requires a valid .kaggle/kaggle.json file, that you can 
         create manually or with the function `create_kaggle_authentication()`.
@@ -1787,7 +1797,7 @@ class DFrame(pd.DataFrame, _DFrame):
             test: str (None)
                 the filename that is used as the test set, e.g. 'test.csv'
             shared: bool (False)
-                save the dataset in ~/.pipetorch instead of ~/.pipetorchuser, allowing to share downloaded
+                save the dataset in ~/notebooks/datasetsshared instead of ~/notebooks/datasets, allowing to share downloaded
                 files between users.
             force: bool (False)
                 when True, the dataset is always downloaded
@@ -1797,7 +1807,7 @@ class DFrame(pd.DataFrame, _DFrame):
 
         Returns: DFrame
         """
-        k = Kaggle(dataset, shared=shared)
+        k = KaggleDataset(dataset, shared=shared)
         if force:
             k.remove_user()
         train = k.read(train, **kwargs)
@@ -1805,41 +1815,7 @@ class DFrame(pd.DataFrame, _DFrame):
             test = k.read(test, **kwargs)
             return cls.from_train_test(train, test)
         return cls(train)
-           
-#     @classmethod
-#     def read_from_kaggle_competition(cls, dataset, train=None, test=None, shared=False, force=False, **kwargs):
-#         train = read_from_kaggle_competition(dataset, filename=train, shared=shared, force=force, **kwargs)
-#         if test is not None:
-#             test = read_from_kaggle_competition(dataset, filename=test, **kwargs)
-#             return cls.from_train_test(train, test)
-#         return cls(train)
-
-#     @classmethod
-#     def read_csv(cls, url, filename=None, path=None, save=False, **kwargs):
-#         """
-#         Reads a .csv file from cache or url. The place to store the file is indicated by path / filename
-#         and when a delimiter is used, this is also used to save the file so that the original delimiter is kept.
-#         The file is only downloaded using the url if it does not exsists on the filing system. If the file is
-#         downloaded and save=True, it is also stored for future use.
-
-#         Arguments:
-#             url: str
-#                 the url to download or a full path pointing to a .csv file
-#             filename: str (None)
-#                 the filename to store the downloaded file under. If None, the filename is extracted from the url.
-#             path: str (None)
-#                 the path in which the file is stored. If None, it will first check the ~/.pipetorch (for sharing
-#                 dataset between users) and then ~/.pipetorchuser (for user specific caching of datasets).
-#             save: bool (False)
-#                 whether to save a downloaded .csv
-#             **kwargs:
-#                 additional parameters passed to pd.read_csv. For example, when a multichar delimiter is used
-#                 you will have to set engine='python'.
-
-#         Returns: DFrame
-#         """
-#         return cls(read_csv(url, filename=filename, path=path, save=save, **kwargs))
-   
+             
     @classmethod
     def read_from_package(cls, package, filename, **kwargs):
         return cls(read_from_package(package, filename, **kwargs))
@@ -1860,8 +1836,8 @@ class DFrame(pd.DataFrame, _DFrame):
             function: func
                 a function that is called to retrieve the DataFrame if the file does not exist.
             path: str (None)
-                the path in which the file is stored. If None, it will first check the ~/.pipetorch (for sharing
-                dataset between users) and then ~/.pipetorchuser (for user specific caching of datasets).
+                the path in which the file is stored. If None, it will first check the ~/notebooks/datasetsshared
+                (for sharing dataset between users) and then ~/notebooks/datasets (for user specific caching of datasets).
             save: bool (True)
                 whether to save a downloaded .csv
             **kwargs:
@@ -1880,7 +1856,7 @@ class DFrame(pd.DataFrame, _DFrame):
     def _constructor(self):
         return DFrame
     
-    def groupby(self, by, axis=0, level=None, as_index=True, sort=True, group_keys=True, observed=False, dropna=True):
+    def groupby(self, by, level=None, as_index=True, sort=True, group_keys=True, observed=False, dropna=True):
         """
         Groups a DFrame just like a Pandas DataFrame. This is useful for 
         learning sequences, since samples are only created using a sliding window
@@ -1892,7 +1868,7 @@ class DFrame(pd.DataFrame, _DFrame):
         
         Returns: pipetorch.PTGroupedDFrame
         """
-        r = super().groupby(by, axis=axis, level=level, as_index=as_index, sort=sort, group_keys=group_keys, observed=observed, dropna=dropna)
+        r = super().groupby(by, level=level, as_index=as_index, sort=sort, group_keys=group_keys, observed=observed, dropna=dropna)
         return self._copy_meta( GroupedDFrame(r) )
 
      
@@ -1936,9 +1912,9 @@ class GroupedDFrame(DataFrameGroupBy, _DFrame):
     _internal_names_set = _DFrame._internal_names_set
 
     def __init__(self, data=None):
-        super().__init__(obj=data.obj, keys=data.keys, axis=data.axis, level=data.level, grouper=data.grouper, exclusions=data.exclusions,
+        super().__init__(obj=data.obj, keys=data.keys, level=data.level, exclusions=data.exclusions,
                 selection=data._selection, as_index=data.as_index, sort=data.sort, group_keys=data.group_keys,
-                observed=data.observed, mutated=data.mutated, dropna=data.dropna)
+                observed=data.observed, dropna=data.dropna)
         _DFrame.__init__(self, data)
 
     @property

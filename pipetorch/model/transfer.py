@@ -1,3 +1,4 @@
+from pipetorch.helper import path_user, path_shared
 import torch
 import torch.nn as nn
 import torchvision.models as models
@@ -75,13 +76,13 @@ class Transfer(DLModel):
             
         user: bool (False)
             the downloaded model is cached in an indicated location. By default, a shared folder
-            ~/.pipetorch to save storage on a server with multiple users.
-            Alternatively, when user=True the model is stored in a user specific ~/.pipetorchuser 
+            ~/notebooks/datasetsshared to save storage on a server with multiple users.
+            Alternatively, when user=True the model is stored in a user specific ~/notebooks/datasets
             folder. In case the users are not allowed write access on the shared folder.
     """
     
     def __init__(self, out_features=None, model=models.resnet34, weights=True, user=False, output_nodes=None):
-        os.environ['TORCH_HOME'] = '~/.pipetorchuser' if user else '~/.pipetorch'
+        os.environ['TORCH_HOME'] = str(path_user() if user else path_shared())
         if weights == True:
             weights = 'DEFAULT'
         elif weights == False:

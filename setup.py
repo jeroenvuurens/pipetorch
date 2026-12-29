@@ -18,16 +18,16 @@ setup(
      name='pipetorch',
      packages=find_packages(),
      #packages=['pipetorch', 'pipetorch.data'],
-     package_data={'pipetorch': ['data/datasets/*']},
+     package_data={'pipetorch': ['data/ptdatasets/*']},
      include_package_data=True,
      version=__version__,
      author="Jeroen Vuurens",
      author_email="jbpvuurens@gmail.com",
      description="A data pipeline library for PyTorch and Machine Learning projects",
      url="https://github.com/jeroenvuurens/pipetorch",
-     download_url="https://github.com/jeroenvuurens/pipetorch/archive/refs/tags/v0.1a.tar.gz",
+     #download_url="https://github.com/jeroenvuurens/pipetorch/archive/refs/tags/v0.1a.tar.gz",
      keywords=['PyTorch', 'SKLearn', 'Machine Learning', 'Neural Network', 'Predictive Analytics'],
-     install_requires=['torch', 'torchvision', 'numpy', 'scikit-learn', 'matplotlib', 'pandas', 'tqdm', 'iterative-stratification', 'optuna', 'seaborn', 'kaggle'],
+     install_requires=['torch', 'torchvision', 'numpy', 'scikit-learn', 'matplotlib', 'pandas', 'tqdm', 'iterative-stratification', 'seaborn'],
      classifiers=alpha
  )
 

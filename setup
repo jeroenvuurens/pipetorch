@@ -1,0 +1,7 @@
+#!/bin/bash -i
+if [ "$CONDA_DEFAULT_ENV" == 'base' ]; then
+   py setup.py install
+   date
+else
+   echo "activate base first"
+fi

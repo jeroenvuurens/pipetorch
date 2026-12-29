@@ -1,12 +1,6 @@
 from .textcollection import TextCollection
 from .dframe import DFrame
-from .helper import path_shared, path_user
-
-def read_torchtext(torchtext_function):
-    try:
-        return torchtext_function(root=path_shared() )
-    except:
-        return torchtext_function(root=path_user() )
+from pipetorch.helper import path_shared, path_user
 
 def wine_quality():
     return DFrame.read_from_kaggle('uciml/red-wine-quality-cortez-et-al-2009')
@@ -27,10 +21,10 @@ def movielens_users():
     return DFrame.read_from_kaggle('odedgolden/movielens-1m-dataset', 'users.dat', sep='::', engine='python', encoding = "ISO-8859-1", names=COLS)
     
 def dam_outflow(**kwargs):
-    return DFrame.read_from_package('pipetorch', 'data/datasets/dam_outflow.csv', **kwargs)
+    return DFrame.read_from_package('pipetorch', 'data/ptdatasets/dam_outflow.csv', **kwargs)
     
 def realestate(**kwargs):
-    return DFrame.read_from_package('pipetorch', 'data/datasets/realestate.csv', **kwargs)
+    return DFrame.read_from_package('pipetorch', 'data/ptdatasets/realestate.csv', **kwargs)
     
 def heart_disease():
     return DFrame.read_from_kaggle('mlms1', 'train.csv', 'test_set.csv')
@@ -106,10 +100,13 @@ def occupancy():
     return DFrame.read_from_kaggle('robmarkcole/occupancy-detection-data-set-uci', 'datatraining.txt', 'datatest.txt')
 
 def ag_news(language='basic_english', min_freq=1, collate='pad'):
-    from torchtext.datasets import AG_NEWS
-    train_iter, test_iter = read_torchtext(AG_NEWS)
-    tc = TextCollection.from_iter(train_iter, test_iter, None, min_freq=min_freq).collate(collate)
-    return tc
+    from datasets import load_dataset
+    news = load_dataset("ag_news")
+    return news
+    #from torchtext.datasets import AG_NEWS
+    #train_iter, test_iter = read_torchtext(AG_NEWS)
+    #tc = TextCollection.from_iter(train_iter, test_iter, None, min_freq=min_freq).collate(collate)
+    #return tc
 
 def bbc_news(language='basic_english', min_freq=1, collate='pad'):
-    return TextCollection.from_csv('/data/datasets/bbc-text.csv', language=language, min_freq=min_freq).collate(collate)
+    return TextCollection.from_kaggle('yufengdev/bbc-fulltext-and-category', language=language, min_freq=min_freq).collate(collate)

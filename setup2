@@ -1,0 +1,9 @@
+#rm -r dist 2>/dev/null
+#!/bin/bash -i
+if [ "$CONDA_DEFAULT_ENV" == 'testpt' ]; then
+   py setup.py install
+   date
+else
+   echo "activate testpt first"
+fi
+

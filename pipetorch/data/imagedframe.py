@@ -1,5 +1,6 @@
-from ..data.dframe import DFrame, Databunch
-from ..data.kagglereader import Kaggle
+
+from .dframe import DFrame, Databunch
+from .kagglereader import Kaggle
 from torchvision.datasets import ImageFolder
 from torchvision.transforms import transforms
 from torch.utils.data import random_split
@@ -365,7 +366,7 @@ class ImageDFrame(DFrame):
         if omit is not None:
             for o in omit:
                 files = [ f for f in files if not f.endswith(o) ]
-        files = [ f for f in files if '/.' not in str(f) ]
+        files = [ f for f in files if '/.' not in str(f)[len(str(folder)):] ]
         if targetindex is None:
             files = [ (str(f), str(f)) for f in files ]
             return ImageDFrame(files, columns=['filename', 'target'])
@@ -385,6 +386,5 @@ class ImageDFrame(DFrame):
             else:
                 r.target = r.target.astype(np.int64)
         else:
-            r = r.categoryy()
+            r = r.category('target')
         return r
-

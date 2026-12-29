@@ -5,11 +5,10 @@ import itertools
 import matplotlib.pyplot as plt
 
 class EvaluatorResults(pd.DataFrame):
-    _metadata = ['evaluator', '_phase', 'df']
+    _metadata = ['evaluator', 'df']
     
     @classmethod
-    def from_evaluator(cls, 
-                       evaluator):
+    def from_evaluator(cls, evaluator):
         r = cls()
         r.evaluator = evaluator
         r.df = evaluator.df
@@ -41,8 +40,7 @@ class EvaluatorResults(pd.DataFrame):
         r = self.drop( columns = [ c for c in self.columns if c[0] == '_' ] )
         return super(EvaluatorResults, r).__repr__()
     
-    def _add(self, 
-             row):
+    def _add(self, row):
         for c in row.columns:
             if c not in self.columns:
                 self.insert(len(self.columns), c, np.NaN)
@@ -54,20 +52,66 @@ class EvaluatorResults(pd.DataFrame):
     @property
     def train(self):
         r = self.loc[self.phase == 'train'].copy()
-        r._phase = 'train'
         return r
     
     @property
     def valid(self):
         r = self.loc[self.phase == 'valid'].copy()
-        r._phase = 'valid'
         return r
     
     @property
     def test(self):
         r = self.loc[self.phase == 'test'].copy()
-        r.phase = 'test'
         return r
+
+    def last(self):
+        last_epoch = self.epoch.max()
+        return last_epoch, self[self.epoch == last_epoch]
+    
+    def last_to_dict(self, *metrics, prefix=''):
+        epoch, last = self.last()
+        return epoch, last.to_dict(*metrics, prefix=prefix)
+    
+    def to_dict(self, *metrics, prefix=''):
+        """
+        Returns a dictionary of the resultset. 
+        
+        The returned value can be modified by first 
+        
+        Args:
+            *metrics: str (None)
+                one or more target metrics/loss
+                If None, all metrics are returned
+            prefix: str ('')
+                for internal purposes, this adds the 
+                phase if there are multiple phases
+        Returns: dict
+            If there are multiple epochs and phases
+            { epoch: {phase_metric:value} }
+            If there is only one epoch
+            {phase_metric:value} 
+            If there is only one phase
+            {metric:value} 
+        """
+        if len(metrics) == 0:
+            return self.to_dict( *self.metric.unique(), prefix=prefix )
+        if len(self.epoch.unique()) > 1:
+            return { epoch:self[self.epoch == epoch].to_dict(*metrics, prefix=prefix) 
+                     for epoch in self.epoch.unique() } 
+        if len(self.phase.unique()) > 1: # return multi phase
+            r = { }
+            for p in self.phase.unique():
+                results = self.loc[self.phase == p]
+                d = results.to_dict(*metrics, prefix=f'{prefix}{p}_')
+                r = dict(r, **d)
+            return r
+        try:
+            r = {f'{prefix}{m}':self.value[self.metric == m].item() for m in metrics }
+            return r
+        except:
+            for m in metrics:
+                assert m in self.metric.unique(), f'metric {m} must be a cached metric'
+            raise
 
     def _plot_predict(self, 
                       pltfunction, 

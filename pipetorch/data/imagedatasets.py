@@ -12,7 +12,8 @@ import os
 from tqdm.notebook import tqdm
 import io
 from PIL import Image, ImageStat
-from ..helper import is_documented_by
+from pipetorch.helper import is_documented_by
+from pipetorch.helper import path_shared, path_user
     
 def create_path(p, mode=0o777):
     path = Path(p)
@@ -30,8 +31,8 @@ def _fast_torchvision(func, root=None, train=False, transform=None, testtransfor
     
     Arguments:
         root: str (None)
-            local path where the dataset is stored. If None, first ~/.pipetorchuser is checked, then
-            ~/.pipetorch (for shared datasets).
+            local path where the dataset is stored. If None, first ~/notebooks/datasets is checked, then
+            ~/notebooks/datasetsshared (for shared datasets).
         
         train: bool (True)
             whether the train or test set is retrieved
@@ -52,14 +53,14 @@ def _fast_torchvision(func, root=None, train=False, transform=None, testtransfor
     """
     if root is None:
         try:
-            return func(root='~/.pipetorchuser', download=False, train=train, 
+            return func(root=path_user(), download=False, train=train, 
                         transform=transform, testtransform=testtransform, size=size, **kwargs)
         except: pass
         try:
-            return func(root='~/.pipetorch', download=False, train=train, 
+            return func(root=path_shared(), download=False, train=train, 
                         transform=transform, testtransform=testtransform, size=size, **kwargs)
         except: pass
-        root = '~/.pipetorchuser'
+        root = path_user()
     return func(root=root, download=download, train=train, 
                 transform=transform, testtransform=testtransform, size=size, **kwargs)
 

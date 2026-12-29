@@ -1,0 +1,11 @@
+rm -r dist 2>/dev/null 
+
+if [ $# -eq 0 ]; then
+   if [ "$1" == "-n" ]; then
+      py patchversion.py
+   fi
+fi
+
+py setuprelease.py bdist_wheel
+py setuprelease.py sdist
+py -m twine upload --repository-url https://upload.pypi.org/legacy/ dist/*

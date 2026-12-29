@@ -55,14 +55,15 @@ def optimizer_to(optim, device):
                         subparam._grad.data = subparam._grad.data.to(device)
 
 class Plot:
-    def __init__(self, xlabel=None, ylabel='Loss', xscale=None, yscale='log', **kwargs):
+    def __init__(self, xlabel=None, ylabel='Loss', xscale=None, yscale='log', figsize=(4,4), **kwargs):
         self.xlabel = xlabel
         self.ylabel = ylabel
         self.xscale = xscale
         self.yscale = yscale
+        self.figsize = figsize
         self.interactive = matplotlib.get_backend() == 'nbAgg'
         if self.interactive:
-            self.figure = plt.figure()
+            self.figure = plt.figure(figsize=self.figsize)
             self.ax = self.figure.gca()
             self.figure.show()
 
@@ -75,7 +76,7 @@ class Plot:
         if self.interactive:
             plt.ioff()
         else:
-            self.figure = plt.figure()
+            self.figure = plt.figure(figsize=self.figsize)
             self.ax = self.figure.gca()
             if self.xlabel:
                 self.ax.set_xlabel(self.xlabel)
@@ -168,15 +169,16 @@ class tqdm_trainer(tqdm):
         valid_dl: PyTorch DataLoader
             the dataloader that is used for validation
     """
-    def __init__(self, epochs, cycle, train_dl, valid_dl, test_dl=None, folds=1, silent=False, iterable=None, desc='Total', total=None, leave=False):
+    def __init__(self, trainers, epochs, cycle, train_dl, valid_dl, test_dl=None, folds=1, silent=False, iterable=None, desc='Total', total=None, leave=False):
         self.train_dl = train_dl
         self.valid_dl = valid_dl
         self.test_dl = test_dl
         self.epochs = epochs
         self.cycle = cycle
         self.folds = folds
+        self.trainers = trainers
         self.reportsleft = self._reports(epochs, cycle)
-        self.batches_per_fold = self._batches(epochs, self.reportsleft, train_dl, valid_dl, test_dl)
+        self.batches_per_fold = self._batches(trainers, epochs, self.reportsleft, train_dl, valid_dl, test_dl)
         self.silent = silent
         if not silent:
             super().__init__(desc=desc, total=self.folds * self.batches_per_fold, leave=leave)
@@ -222,9 +224,11 @@ class tqdm_trainer(tqdm):
         return math.ceil(epochs / cycle)
     
     @classmethod
-    def _batches(self, epochs, reports, train_dl, valid_dl, test_dl=None):
+    def _batches(self, trainers, epochs, reports, train_dl, valid_dl, test_dl=None):
         """
         Arguments:
+            trainers: int
+                the number of trainers
             epochs: int
                 the number of epochs to train
             reports: int
@@ -244,7 +248,7 @@ class tqdm_trainer(tqdm):
         try:
             batches += len(test_dl) * test_dl.batch_size * reports
         except: pass
-        return batches
+        return batches * trainers
 
 def to_numpy(arr):
     if type(arr) is torch.Tensor:

@@ -6,26 +6,72 @@ import matplotlib.pyplot as plt
 from operator import itemgetter
 from mpl_toolkits.mplot3d import Axes3D
 from matplotlib import cm
-from .evaluateresults import EvaluatorResults
+from pipetorch.evaluate.evaluateresults import EvaluatorResults
 from collections.abc import Iterable
-from .study import Study
+from collections import defaultdict
+from inspect import signature
+#from pipetorch.evaluate.study import Study
+from abc import ABC, abstractmethod
+from torcheval.metrics import *
+from sklearn.metrics import *
+import torch
 
-class Evaluator:
-    def __init__(self, df, *metrics):
+class Evaluator(ABC):
+    def __init__(self, df, *metrics, shared=None, label=None):
         self.df = df
         self.metrics = metrics
-        self.reset()   # create a fresh set of results
+        self.label = label
+        self.shared = shared
+        self._current_annotation = None
+        self._results = None
+
+    @classmethod
+    def torcheval_module( cls, f ):
+        return f.__module__.split('.')[0] == 'torcheval'
+        
+    @classmethod
+    def from_metrics(cls, df, *metrics, shared=None, label=None):
+        if len(metrics) == 0:
+            return EvaluatorSK( df, *metrics, shared=shared, label=label)
+        torcheval = Evaluator.torcheval_module( metrics[0] )
+        if torcheval:
+            for m in metrics:
+                assert Evaluator.torcheval_module( m ), f'All metrics must be from torcheval or not: {m} given conflict'
+            return EvaluatorTorch( df, *metrics, shared=shared, label=label)
+        else:
+            for m in metrics:
+                assert not Evaluator.torcheval_module( m ), f'All metrics must be from torcheval or not: {m} given conflict'
+            return EvaluatorSK( df, *metrics, shared=shared, label=label)
+            
+    @classmethod
+    def share(cls, df, evaluator, label=None):
+        r = cls(df, *evaluator.metrics, shared=evaluator, label=label)
     
-    def clone(self):
-        return Evaluator(self.df, self.metrics)
-    
-    def append(self, evaluator):
-        r = copy.copy(self)
-        r.results = r.results.append(evaluator.results, sort=True, ignore_index=True)
-        return r
+    def appendresults(self, results):
+        r = pd.concat([self.allresults, results], axis=0, sort=True, ignore_index=True)
+        self.results = self.results._copy_meta(r)
     
     def __repr__(self):
         return repr(self.results)
+    
+    @property
+    def model_dict(self):
+        try:
+            return self._model_dict
+        except:
+            if self.label is not None:
+                self._model_dict = { 'label': self.label }
+            else:
+                self._model_dict = {}
+            return self._model_dict
+    
+    def clone(self):
+        r = Evaluator.from_metrics(self.df, *self.metrics, shared=self.shared, label=self.label)
+        r._current_annotation = self._current_annotation
+        r._results = EvaluatorResults(self._results)
+        r._results.evaluator = r
+        r._results.df = r.df
+        return r
     
     def _1d(self, y):
         if y is None:
@@ -85,28 +131,34 @@ class Evaluator:
     def test(self):
         return self.results.test
     
+    def last(self):
+        return self.results.last()
+    
+    def last_to_dict(self, *metrics, prefix=''):
+        return self.results.last_to_dict(*metrics, prefix=prefix)
+    
+    def to_dict(self, *metrics, prefix=''):
+        """
+        returns the evaluator results in a dictionary form
+        { epoch: {phase_metric:value} }, or see the 
+        description in EvaluatorResults for more options.
+        """
+        return self.results.to_dict(*metrics, prefix=prefix)
+
     def __getitem__(self, key):
         return self.results[key]
     
-    def study(self, **kwargs):
-        return Study.create_study(self, **kwargs)
-    
     def _metric_to_name(self, metric):
+        if type(metric) == str:
+            return metric
         try:
             return metric.__name__
         except:
-            return metric
+            try:
+                return metric.__class__.__name__
+            except:
+                return metric
     
-    def compute_metrics(self, true_y, pred_y, df=None):
-        df = df if df is not None else self.df
-        true_y = self._inverse_scale_y( df, true_y )
-        pred_y = self._inverse_scale_y( df, pred_y )
-        pred_y = self._1d(pred_y)
-        true_y = self._1d(true_y)
-        if len(self.metrics) > 0:
-            return {self._metric_to_name(m): m(true_y, pred_y) for m in self.metrics}
-        return dict()
-
     def _trunc_float(self, f):
         if type(f) == float:
             return np.float64(f)
@@ -115,7 +167,7 @@ class Evaluator:
         elif type(f) == list:
             return repr([np.float32(v) for v in f])
         elif type(f) == np.ndarray:
-            return repr(np.array([np.float32(v) for v in f]))
+            return np.float32(f.item())
         else:
             return f
     
@@ -126,9 +178,27 @@ class Evaluator:
             r.append( pd.DataFrame(d, index=[0]))
         return pd.concat(r, axis=1)
     
-    def reset(self):
-        self.results = EvaluatorResults.from_evaluator(self)
-        self._current_annotation = None
+    @property
+    def allresults(self):
+        if self.shared is not None:
+            return self.shared.allresults
+        elif self._results is None:
+            self._results = EvaluatorResults.from_evaluator(self)
+        return self._results    
+    
+    @property
+    def results(self):
+        if len(self.model_dict) > 0:
+            if len(self.allresults) > 0:
+                return self.allresults.loc[(self.allresults[list(self.model_dict)] == pd.Series(self.model_dict)).all(axis=1)]
+        return self.allresults
+    
+    @results.setter
+    def results(self, value):
+        if self.shared is not None:
+            self.shared.results = value
+        else:
+            self._results = value
     
     def _resolve_targets(self, *targets):
         """
@@ -248,63 +318,10 @@ class Evaluator:
             { metric:value }
             A dictionary of values obtained over the cached metrics on the validation set
         """
-        targets = self._resolve_targets(*targets)
         r = self.metrics_optimum(*targets, direction=None, directions=None, validation=None, test=None, **select)
         return [ r[t] for t in targets ]
     
-    def train_valid_sklearn(self, df):
-        pass
-#             model.fit(df.train_X, df.train_y)
-#             valid_pred = df.valid._predict(predict)
-#             metrics = self.compute_metrics(df.valid_y, valid_pred, df)
-#             for k, v in metrics.items():
-#                 results_valid[k] += v * len(df.valid_X) / len(df)
-#             train_pred = dfk.train._predict(predict)
-#             y = dfk._inverse_scale_y( y )
-#             y_pred = dfk._inverse_scale_y( y_pred )
-#             metrics = self.compute_metrics(y, y_pred)
-#             for k, v in metrics.items():
-#                 results_train[k] += v  * len(dfk.train_X) / len(df)
-    
-    def run(self, train, predict, model=None, df=None, n_splits=1, stratify=None, **userannot):
-        if df is None:
-            df = self.df
-        if n_splits == 1:
-            train(df.train_X, df.train_y)
-            self.score_train(predict, df=df, **userannot)
-            self.score_valid(predict, df=df, **userannot)
-        else:
-            train_y = []
-            train_y_pred = []
-            valid_y = []
-            valid_y_pred = []
-            for dfk in df.kfold(n_splits=n_splits, stratify=stratify):
-                train(dfk.train_X, dfk.train_y)
-                y_pred = dfk.valid._predict_y(predict)
-                valid_y.append(dfk.valid_y)
-                valid_y_predict.append(dfk.valid._predict_y(predict))
-                y_pred = dfk.train._predict_y(predict)
-                train_y.append(dfk.train_y)
-                train_y_predict.append(dfk.train._predict_y(predict))
-            self._store_metrics(train_y, train_y_pred, df=dfk, annot={'phase':'train'}, **userannot)
-            self._store_metrics(valid_y, valid_y_pred, df=dfk, annot={'phase':'valid'}, **userannot)
-             
-    def run_sklearn(self, model, df=None, **annot):
-        self.run(model.fit, model.predict, model=model, df=df, **annot)
-
-    def _inverse_scale_y(self, df, y):
-        if callable(getattr(df, "inverse_scale_y", None)):
-            return df.inverse_scale_y( y )
-        return y
-        
-    def _store_predict(self, predict, df, annot={}, **userannot):
-        y_pred = df._predict_y(predict)
-        self._store_metrics(df.y, y_pred, df=df, annot=annot, **userannot)        
-        
-    def _store_metrics(self, y, y_pred, df=None, annot={}, **userannot):
-        if df is None:
-            df = self.df
-        metrics = self.compute_metrics(y, y_pred, df=df)
+    def _store_accumulated_metrics(self, metrics, annot={}, **userannot):
         for m, value in metrics.items():
             self._store_metric(m, value, annot=annot, **userannot)
         return metrics
@@ -317,36 +334,10 @@ class Evaluator:
         converted to np.float32. Also list and tuple values of the annotations cause
         problems, therefore these are converted into Strings. 
         """
-        
+        userannot = dict(userannot, **self.model_dict)
         self._current_annotation = { key:self._trunc_float(value) for key, value in userannot.items() }
         annot = { key:self._trunc_float(value) for key, value in annot.items() }
-        self.results = self.results._add(self._dict_to_df({'metric':metric, 'value': value}, annot, self._current_annotation))
-            
-    def score_train(self, predict, df=None, annot={}, **userannot):
-        if df is None:
-            df = self.df
-        annot['phase'] = 'train'
-        self._store_predict(predict, df.train, annot=annot, **userannot)
-            
-    def score_valid(self, predict, df=None, annot={}, **userannot):
-        if df is None:
-            df = self.df
-        annot['phase'] = 'valid'
-        if len(df.valid_X) > 0:
-            self._current_annotation = annot
-            self._store_predict(predict, df.valid, annot=annot, **userannot)
-
-    def score_test(self, predict, df=None, annot={}, **userannot):
-        if df is None:
-            df = self.df
-        annot['phase'] = 'test'
-        if len(df.test_X) > 0:
-            self._current_annotation = annot
-            self._store_predict(predict, df.test, annot=annot, **userannot)
-          
-    def score(self, predict, df=None, annot={}, **userannot):
-        self.score_train(predict, df=df, annot=annot, **userannot)
-        self.score_valid(predict, df=df, annot=annot, **userannot)
+        self.results = self.allresults._add(self._dict_to_df({'metric':metric, 'value': value}, annot, self._current_annotation))
         
     def _order(self, X):
         return X[:, 0].argsort(axis=0)
@@ -511,7 +502,7 @@ class Evaluator:
             yield g, self.results._copy_meta(d)
     
     def scatter_metric(self, x, y=None, series='phase', select=None, xlabel = None, ylabel = None, title=None, label_prefix='', label=None, fig=None, **kwargs):
-        y = y or self.metrics[0].__name__
+        y = y or self._metric_to_name(self.metrics[0])
         selection = self._select(select)
         selection = selection[selection.metric == y]
         ylabel = ylabel or y
@@ -521,13 +512,16 @@ class Evaluator:
             d.scatter(x, y='value', xlabel=xlabel, ylabel=y, title=title, label=g, fig=fig, **kwargs)
     
     def line_metric(self, x, y=None, series='phase', select=None, xlabel = None, ylabel = None, title=None, label_prefix='', label=None, fig=None, legendargs={}, **kwargs):
-        y = y or self.metrics[0].__name__
+        y = y or self._metric_to_name(self.metrics[0])
         selection = self._select(select)
         selection = selection[selection.metric == y]
         ylabel = ylabel or y
         unique_groups = len([ a for a in self._groups(selection, series=series) ])
         for g, d in self._groups(selection, series=series):
-            g = label or (label_prefix + str(g) if unique_groups > 1 else ylabel)
+            g = label or (label_prefix + str(g))
+            try:
+                d.value = d.value.numpy()
+            except: pass
             d.line(x, y='value', xlabel=xlabel, ylabel=ylabel, title=title, label=g, fig=fig, **kwargs)
         
 class _figures:
@@ -766,3 +760,404 @@ class _figure2d(_figures):
     @property
     def X(self):
         return self.df.X
+    
+
+def _convert_1d_array(v):
+    if type(v) == torch.Tensor:
+        v = v.cpu().numpy()
+    if len(v.shape) == 2 and v.shape[1] == 1:
+        return v.squeeze(1)
+    return v
+
+def _convert_loss(v):
+    if type(v) == torch.tensor:
+        v = v.cpu().numpy()
+    if len(v.shape) == 2 and v.shape[1] == 1:
+        return v.squeeze(1)
+    return v
+
+class EvaluatorSK(Evaluator):
+    def __init__(self, df, *metrics, shared=None, label=None):
+        super().__init__(df, *metrics, shared=shared, label=label)
+        self._set_compute_metrics_func_default()
+        self.set_preprocess_df(df)
+    
+    @classmethod
+    def share(cls, df, evaluator, label=None):
+        r = cls(df, *evaluator.metrics, shared=evaluator, label=label)
+        return r
+        
+    def clone(self):
+        return EvaluatorSK(self.df, self.metrics)
+        
+    @property
+    def compute_metrics_func(self):
+        return self._compute_metrics_func
+    
+    @compute_metrics_func.setter
+    def compute_metrics_func(self, value):
+        assert callable(value), 'You can only set compute metrics to a function (true_y, pred_y)'
+        sig = signature(value)
+        assert len(sig.parameters) == 2, 'You can only set a function that accepts 2 parameters (true_y, pred_y)'
+        self._compute_metrics_func = value
+        
+    def _set_compute_metrics_func_default(self):
+        def compute(true_y, pred_y):
+            return {self._metric_to_name(m): m(true_y, pred_y) for m in self.metrics}
+        self.compute_metrics_func = compute
+        
+    @property
+    def preprocess_results_func(self):
+        return self._preprocess_results
+    
+    @preprocess_results_func.setter
+    def preprocess_results_func(self, value):
+        assert callable(value), 'You can only set proprocess to a function (true_y, pred_y)'
+        sig = signature(value)
+        assert len(sig.parameters) == 2, 'You can only set a function that accepts 2 parameters (true_y, pred_y)'
+        self._preprocess_results = value
+    
+    def set_preprocess_df(self, df):
+        def process(true_y, pred_y):
+            true_y = self._inverse_scale_y( df, true_y )
+            pred_y = self._inverse_scale_y( df, pred_y )
+            pred_y = self._1d(pred_y)
+            true_y = self._1d(true_y)
+            return true_y, pred_y
+        self.preprocess_results_func = process
+    
+    def unset_preprocess_func(self):
+        self.preprocess_results_func = lambda x,y: (x,y)
+    
+    def compute_metrics(self, true_y, pred_y, hash=0):
+        if len(self.metrics) > 0:
+            true_y, pred_y = self.preprocess_results_func(true_y, pred_y)
+            return self.compute_metrics_func(true_y, pred_y)
+        return dict()
+
+    def _store_predict(self, predict, df, annot={}, **userannot):
+        y_pred = df._predict_y(predict)
+        self._store_metrics(df.y, y_pred, df=df, annot=annot, **userannot)        
+        
+    def _store_metrics(self, y, y_pred, df=None, annot={}, **userannot):
+        if df is None:
+            df = self.df
+        if df is None:
+            metrics = self.compute_metrics(y, y_pred)
+        else:
+            metrics = self.compute_metrics(y, y_pred, df=df)
+        for m, value in metrics.items():
+            self._store_metric(m, value, annot=annot, **userannot)
+        return metrics
+
+    def score_train(self, predict, df=None, annot={}, **userannot):
+        if df is None:
+            df = self.df
+        annot['phase'] = 'train'
+        self._store_predict(predict, df.train, annot=annot, **userannot)
+            
+    def score_valid(self, predict, df=None, annot={}, **userannot):
+        if df is None:
+            df = self.df
+        annot['phase'] = 'valid'
+        if len(df.valid_X) > 0:
+            self._current_annotation = annot
+            self._store_predict(predict, df.valid, annot=annot, **userannot)
+
+    def score_test(self, predict, df=None, annot={}, **userannot):
+        if df is None:
+            df = self.df
+        annot['phase'] = 'test'
+        if len(df.test_X) > 0:
+            self._current_annotation = annot
+            self._store_predict(predict, df.test, annot=annot, **userannot)
+          
+    def accumulate_metrics(self, true_y, pred_y, loss, acc={}):
+        acc2 = self.compute_metrics(true_y, pred_y)
+        acc2['loss'] = loss
+        acc2 = { k: v * len(true_y) + acc.get(k, 0) for k, v in acc2.items()}
+        acc2['_n'] = len(true_y) + acc.get('_n', 0)
+        return acc2
+    
+    def compute_accumulated_metrics(self, metrics):
+        if '_n' in metrics:
+            return { k: v / metrics['_n']  for k, v in metrics.items() if k != '_n' }
+        return metrics
+    
+    def reset(self):
+        for a in ['_train_metrics', '_valid_metrics', '_test_metrics', '_train_loss', '_valid_loss', '_test_loss']:
+            try:
+                delattr(self, a)
+            except: pass
+
+    @property
+    def train_loss(self):
+        try:
+            return self._train_loss
+        except:
+            self._train_loss = SKMean()
+            return self._train_loss
+        
+    @property
+    def valid_loss(self):
+        try:
+            return self._valid_loss
+        except:
+            self._valid_loss = SKMean()
+            return self._valid_loss
+        
+    @property
+    def test_loss(self):
+        try:
+            return self._test_loss
+        except:
+            self._test_loss = SKMean()
+            return self._test_loss
+        
+    @property
+    def train_metrics(self):
+        try:
+            return self._train_metrics
+        except:
+            self._train_metrics = [ (self._metric_to_name(m), SKMetric(m)) for m in self.metrics ]
+            return self._train_metrics
+    
+    @property
+    def valid_metrics(self):
+        try:
+            return self._valid_metrics
+        except:
+            self._valid_metrics = [ (self._metric_to_name(m), SKMetric(m)) for m in self.metrics ]
+            return self._valid_metrics
+    
+    @property
+    def test_metrics(self):
+        try:
+            return self._test_metrics
+        except:
+            self._test_metrics = [ (self._metric_to_name(m), SKMetric(m)) for m in self.metrics ]
+            return self._test_metrics
+    
+    def reset_metrics(self):  
+        for name, metric in self.train_metrics:
+            metric.reset()
+        for name, metric in self.valid_metrics:
+            metric.reset()
+        for name, metric in self.test_metrics:
+            metric.reset()
+        self.train_loss.reset()
+        self.valid_loss.reset()
+        self.test_loss.reset()
+            
+    def accumulate_train_metrics(self, true_y, pred_y, loss):
+        pred_y = _convert_1d_array(pred_y)
+        true_y = _convert_1d_array(true_y)
+        for name, metric in self.train_metrics:
+            metric.update(pred_y, true_y)
+        self.train_loss.update(_convert_1d_array(loss), weight=len(true_y))
+        
+    def accumulate_valid_metrics(self, true_y, pred_y, loss):
+        pred_y = _convert_1d_array(pred_y)
+        true_y = _convert_1d_array(true_y)
+        for name, metric in self.valid_metrics:
+            metric.update(pred_y, true_y)
+        self.valid_loss.update(_convert_1d_array(loss), weight=len(true_y))
+        
+    def accumulate_test_metrics(self, true_y, pred_y, loss):
+        pred_y = _convert_1d_array(pred_y)
+        true_y = _convert_1d_array(true_y)
+        for name, metric in self.test_metrics:
+            metric.update(pred_y, true_y)
+        self.test_loss.update(_convert_1d_array(loss), weight=len(true_y))
+        
+    def compute_train_metrics(self):
+        r = { name: metric.compute() for name, metric in self.train_metrics }
+        r['loss'] = self.train_loss.compute()
+        return r
+    
+    def compute_valid_metrics(self):
+        r = { name: metric.compute() for name, metric in self.valid_metrics }
+        r['loss'] = self.valid_loss.compute()
+        return r
+    
+    def compute_test_metrics(self):
+        r = { name: metric.compute() for name, metric in self.test_metrics }
+        r['loss'] = self.test_loss.compute()
+        return r
+    
+class SKMetric:
+    def __init__(self, metric):
+        self._metric = metric
+        self.reset()
+        
+    def update(self, pred_y, true_y):                 
+        self.pred.append(pred_y)
+        self.true.append(true_y)
+        
+    def compute(self):
+        true = np.concatenate(self.true, axis=0)
+        predict = np.concatenate(self.pred, axis=0)
+        return self._metric(true, predict)
+    
+    def reset(self):
+        self.pred = []
+        self.true = []
+
+class SKMean:
+    def __init__(self):
+        self.reset()
+        
+    def update(self, score, weight):                 
+        self.weight.append(weight)
+        self.score.append(score)    
+        
+    def compute(self):
+        return np.sum([ w*v for w, v in zip(self.weight, self.score)])/np.sum(self.weight)
+    
+    def reset(self):
+        self.score = []
+        self.weight = []
+
+def _convert_1d_tensor(tensor):
+    if len(tensor.shape) == 2 and tensor.shape[1] == 1:
+        return tensor.squeeze(1)
+    return tensor
+ 
+class EvaluatorTorch(Evaluator):
+    def __init__(self, trainer, *metrics, shared=None, label=None):
+        super().__init__(trainer, *metrics, shared=shared, label=label)
+    
+    @classmethod
+    def share(cls, trainer, evaluator, label=None):
+        r = cls(trainer, *evaluator.metrics, shared=evaluator, label=label)
+        return r
+
+    @property
+    def trainer(self):
+        return self.df
+    
+    def clone(self):
+        return EvaluatorTorch(self.trainer, self.metrics)
+    
+    def reset(self):
+        for a in ['_train_metrics', '_valid_metrics', '_test_metrics', '_train_loss', '_valid_loss', '_test_loss']:
+            try:
+                delattr(self, a)
+            except: pass
+    
+
+#     @property
+#     def converted_results(self):
+#         try:
+#             return self._converted_results
+#         except:
+#             self._converted_results = copy.copy(self.results)
+#             values = [ ]
+#             self._converted_results.loc[:, 'value'] = self._converted_results.value.apply(lambda v: _convert_tensor_value(v))
+#             return self._converted_results
+    
+    def value_to_numpy(self, value):
+        try:
+            return value.cpu().numpy().item()
+        except:
+            return value
+    
+    def _dict_to_df(self, *dicts):
+        dicts = [ { key: self.value_to_numpy(value) for key, value in d.items() }
+                 for d in dicts ]
+        return super()._dict_to_df(*dicts)
+
+    @property
+    def train_metrics(self):
+        try:
+            return self._train_metrics
+        except:
+            self._train_metrics = [ (self._metric_to_name(m), m(device = self.trainer.device)) for m in self.metrics ]
+            return self._train_metrics
+    
+    @property
+    def valid_metrics(self):
+        try:
+            return self._valid_metrics
+        except:
+            self._valid_metrics = [ (self._metric_to_name(m), m(device = self.trainer.device)) for m in self.metrics ]
+            return self._valid_metrics
+    
+    @property
+    def test_metrics(self):
+        try:
+            return self._test_metrics
+        except:
+            self._test_metrics = [ (self._metric_to_name(m), m(device = self.trainer.device)) for m in self.metrics ]
+            return self._test_metrics
+    
+    @property
+    def train_loss(self):
+        try:
+            return self._train_loss
+        except:
+            self._train_loss = Mean(device = self.trainer.device)
+            return self._train_loss
+        
+    @property
+    def valid_loss(self):
+        try:
+            return self._valid_loss
+        except:
+            self._valid_loss = Mean(device = self.trainer.device)
+            return self._valid_loss
+        
+    @property
+    def test_loss(self):
+        try:
+            return self._test_loss
+        except:
+            self._test_loss = Mean(device = self.trainer.device)
+            return self._test_loss
+        
+    def reset_metrics(self):  
+        for name, metric in self.train_metrics:
+            metric.reset()
+        for name, metric in self.valid_metrics:
+            metric.reset()
+        for name, metric in self.test_metrics:
+            metric.reset()
+        self.train_loss.reset()
+        self.valid_loss.reset()
+        self.test_loss.reset()
+            
+    def accumulate_train_metrics(self, true_y, pred_y, loss):
+        pred_y = _convert_1d_tensor(pred_y)
+        true_y = _convert_1d_tensor(true_y)
+        for name, metric in self.train_metrics:
+            metric.update(pred_y, true_y)
+        self.train_loss.update(loss, weight=len(true_y))
+        
+    def accumulate_valid_metrics(self, true_y, pred_y, loss):
+        pred_y = _convert_1d_tensor(pred_y)
+        true_y = _convert_1d_tensor(true_y)
+        for name, metric in self.valid_metrics:
+            metric.update(pred_y, true_y)
+        self.valid_loss.update(loss, weight=len(true_y))
+        
+    def accumulate_test_metrics(self, true_y, pred_y, loss):
+        pred_y = _convert_1d_tensor(pred_y)
+        true_y = _convert_1d_tensor(true_y)
+        for name, metric in self.test_metrics:
+            metric.update(pred_y, true_y)
+        self.test_loss.update(loss, weight=len(true_y))
+        
+    def compute_train_metrics(self):
+        r = { name: metric.compute() for name, metric in self.train_metrics }
+        r['loss'] = self.train_loss.compute()
+        return r
+    
+    def compute_valid_metrics(self):
+        r = { name: metric.compute() for name, metric in self.valid_metrics }
+        r['loss'] = self.valid_loss.compute()
+        return r
+    
+    def compute_test_metrics(self):
+        r = { name: metric.compute() for name, metric in self.test_metrics }
+        r['loss'] = self.value_to_numpy(self.test_loss.compute())
+        return r

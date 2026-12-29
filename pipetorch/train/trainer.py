@@ -6,17 +6,30 @@ from torch.optim import AdamW, Adam, RMSprop, Adadelta, Adagrad, Adamax, LBFGS, 
 import timeit
 import sys
 import copy
-import inspect
+import gc
 import numpy as np
 import math
-from ..evaluate.evaluate import Evaluator
-from ..helper import run_magic
+import hashlib
+import pickle
+from pathlib import Path
+from pipetorch.evaluate.evaluate import Evaluator
+from torcheval.metrics import *
+from sklearn.metrics import *
+from pipetorch.helper import run_magic, halt_notebook
 from torch.optim.lr_scheduler import OneCycleLR, ConstantLR
-from .tuner import *
-from .helper import nonondict, tqdm_trainer, partial_replace_args, optimizer_to
+from pipetorch.train.tuner import *
+from pipetorch.train.helper import tqdm_trainer, partial_replace_args, optimizer_to
+from torch.nn.parallel.comm import broadcast
 from functools import partial
 import pandas as pd
 import os
+from io import StringIO
+from collections import Counter
+from operator import itemgetter
+import warnings
+try:
+    import torch_xla.core.xla_model as xm
+except: pass
     
 def to_numpy(arr):
     try:
@@ -51,11 +64,12 @@ class ordered_dl:
         if exc_type is not None:
             return False
 
-class silencetrainer:
-    def __init__(self, trainer, silent=True):
+class trainsession:
+    def __init__(self, trainer, silence=True, cleanup=True):
         self.trainer = trainer
         self.old_silent = trainer.silent
-        self.new_silent = silent
+        self.new_silent = silence
+        self.cleanup = cleanup
 
     def __enter__(self):
         self.trainer.silent = self.new_silent
@@ -63,6 +77,8 @@ class silencetrainer:
 
     def __exit__(self, exc_type, exc_value, tb):
         self.trainer.silent = self.old_silent
+        if self.cleanup:
+            self.trainer.cleanup()
 
 def argmax(y):
     return torch.argmax(y, dim=1)
@@ -118,7 +134,7 @@ class Trainer:
             when databunch is not used, you can use the named argument to
             assign an iterable or DataLoader used for validation
             
-        metrics: callable or list of callable
+        metrics: callable or list of callable (None)
             One or more functions that can be called with (y, y_pred)
             to compute an evaluation metric. This will automatically be
             done during training, for both the train and valid sets.
@@ -145,6 +161,14 @@ class Trainer:
               an upper bound and lower bound. You can optionally use
               'cycle' when calling 'train' to restart ConstantLR 
               every 'cycle' epochs.
+              
+        cycle: Float (None)
+            resets the optimizer and scheduler after this number of cycles. By default, the
+            setting for a lead trainer will be used, or 1 of this is the lead trainer.
+            
+        report: Float (None)
+            runs the validation after this many epochs. When None and cycle is set,
+            cycle will be used, otherwise 1 will be used
               
         weight_decay: float
             When set, the trainer will attempt to instantiate an optimizer
@@ -199,9 +223,34 @@ class Trainer:
             If no post_forward is found, and the loss function is unknown, then None is used
             and a warning is printed. Pass post_forward=False to suppress this warning.
             
+        annotation: {}
+            a dictionary with values that are added to the recorded results of a training. All results
+            are always annotated with:
+            - model(name as given by the trainer's label), 
+            - phase (train, valid or test)
+            - epoch
+            
+            Addionally, you can add values that can help to distinguish several series of experiments 
+            that are recorded in the same resultset (actually an Evaluator that holds EvaluatorResults). 
+            There are a few reasons to do this: 
+            (1) it becomes easier to compare experiments that are recorded in the same resultset and 
+            (2) for determining the optimal epoch in a training run (using optimum()),
+            the trainer will only consider results with the same annotation.
+            
         silent: bool (False)
             Whether this trainer will print messages
             
+        halt_notebook: bool (False)
+            If True, after a call to train() the model is automatically saved and the notebook is
+            halted. This is done automatically to free up resources and because users tend to forget
+            to close off their notebooks.
+            
+        callback: func(metrics) (None)
+            A callback function f(metrics) -> bool that will be called at the end of every cycle 
+            with a dictionary containing the validation metrics of the last cycle. Typical use cases
+            are to collect metrics, or to terminate/prune training early. The latter can be achieved
+            in a soft way by returning True or throwing an Exception to terminate training.
+                
         debug: bool (False)
             stores X, y and y_pred in properties so that they can be inspected
             when an error is thrown.
@@ -209,46 +258,61 @@ class Trainer:
     def __init__(self, 
                  model, 
                  loss, 
-                 *databunch,
                  train_dl=None,
-                 test_dl=None,
                  valid_dl=None,
-                 metrics = [], 
+                 test_dl=None,
+                 *,
+                 db=None,
+                 metrics = None, 
                  optimizer='AdamW', 
                  scheduler=None, 
                  weight_decay=None, 
-                 betas=None, 
-                 gpu=False,
+                 betas=None,
+                 lr=1e-2,
+                 cycle=None,
+                 report=None,
+                 gpu=True,
                  random_state=None, 
                  evaluator=None, 
+                 evaluator_class=Evaluator.from_metrics,
                  debug=False,
                  silent=False,
-                 post_forward=None):
-        
+                 save_lowest=False, 
+                 save_highest=False, 
+                 pbar=None,
+                 targetloss=None, 
+                 targettrainloss=None, 
+                 earlystop=False,
+                 post_forward=None,
+                 annotation={},
+                 validate=True, 
+                 test=False,
+                 label=None,
+                 callback=None,
+                 batch_to_X=None,
+                 batch_to_y=None,
+                 halt_notebook=False
+                ):
         # the amount of epochs in a cycle, 
         # validation is only done at the end of each cycle
         self.loss = loss
         self.random_state = random_state
-        self._gpu = False
-        self.gpu(gpu)
-        if len(databunch) > 0:
-            assert train_dl is None, 'Positional arguments after the loss function are considered as a databunch, you cannot use that with the named argument train_dl'
-            assert test_dl is None, 'Positional arguments after the loss function are considered as a databunch, you cannot use that with the named argument test_dl'
-            assert valid_dl is None, 'Positional arguments after the loss function are considered as a databunch, you cannot use that with the named argument valid_dl'            
-            self.data = databunch
+        self.gpu = gpu
+        if db is not None:
+            assert train_dl is None, 'You cannot use a databunch with train_dl'
+            assert test_dl is None, 'You cannot use a databunch with test_dl'
+            assert valid_dl is None, 'You cannot use a databunch with valid_dl'            
+            self.databunch = db
         else:
             assert train_dl is not None, 'You must specify train_dl'
             assert valid_dl is not None, 'You must specify valid_dl'
-            if test_dl is None:
-                self.data = (train_dl, valid_dl)
-            else:
-                self.data = (train_dl, valid_dl, test_dl)
-        self._model = model
+            self.train_dl = train_dl
+            self.valid_dl = valid_dl
+            self.test_dl = test_dl
         self._debug = debug
         self.silent = silent
+        self._callback = callback
         self._set_post_forward(post_forward, model, loss)
-        self.optimizer = optimizer
-        self.scheduler = scheduler
         if self.random_state is not None:
             torch.backends.cudnn.deterministic=True
             torch.manual_seed(self.random_state)
@@ -257,92 +321,292 @@ class Trainer:
         self.batch = 0
         self.weight_decay = weight_decay
         self.betas = betas
+        self.optimizer = optimizer
+        self.scheduler = scheduler
         self.lowest_validloss=None
+        self.highest_validmetric=None
         self.lowest_validtest_loss=None
         self.lowest_validtest_y=None
         self.lowest_validtest_y_pred=None
         if evaluator is not None:
-            assert metrics == [], 'When you assign an evaluator, you cannot assign different metrics to a trainer'
+            assert metrics == None, 'When you assign an evaluator, you cannot assign different metrics to a trainer'
             self._evaluator = evaluator
             self.metrics = evaluator.metrics
         else:
-            self.metrics = metrics
+            self.metrics = metrics or []
+        self.evaluator_class = evaluator_class
+        self.cycle_length = cycle
+        self._report = report
+        self._conf_validate = validate
+        self._conf_test = test
+        self._conf_validate_annotation = annotation
+        self.label = label
+        self._conf_earlystop = earlystop
+        self._conf_save_lowest = save_lowest
+        self._conf_save_highest = save_highest
+        self.targetloss = targetloss
+        self.targettrainloss = targettrainloss
+        self.lr = lr
+        self.pbar = pbar
+        self.lead_trainer = None
+        self._halt_notebook = halt_notebook
+        self.model = model
+        
+    def cotrain(self, 
+                 model, 
+                 loss, 
+                 metrics = None, 
+                 optimizer='AdamW', 
+                 scheduler=None,
+                 weight_decay=None, 
+                 betas=None, 
+                 gpu=True,
+                 random_state=None, 
+                 debug=False,
+                 silent=True,
+                 post_forward=None,
+                 lr=1e-2,
+                 cycle=None,
+                 report=None,
+                 halt_notebook=False,
+                 save_lowest=False, 
+                 save_highest=False, 
+                 pbar=None,
+                 label=None,
+                 batch_to_X=None,
+                 batch_to_y=None,
+                 annotation=None
+                ):
+        """
+        Create a CoTrainer that will be registered to this Trainer. 
+        
+        Any call to train() with nothing
+        more than epochs and cycle will train the Trainer and all registered CoTrainers 
+        simultaneously using the same datafeed and thus being much more efficient on servers with
+        a disk I/O bottleneck. The CoTrainer will always share the 
+        
+        """
+        metrics = metrics or self.metrics
+        return CoTrainer(self, model, loss, metrics=metrics, optimizer=optimizer,
+                        scheduler=scheduler, weight_decay=weight_decay, betas=betas,
+                        gpu=gpu, random_state=random_state, 
+                        debug=debug, silent=silent,
+                        post_forward=post_forward, lr=lr, cycle=cycle, report=None,
+                        save_lowest=save_lowest, save_highest=save_highest, pbar=pbar, label=label, 
+                        batch_to_X=batch_to_X, batch_to_y=batch_to_y, annotation=annotation)
+
+    @classmethod
+    def multi(cls, models, 
+                 losses, 
+                 db=None,
+                 train_dl=None,
+                 test_dl=None,
+                 valid_dl=None,
+                 metrics = None, 
+                 optimizers='AdamW', 
+                 schedulers=None, 
+                 weight_decays=None, 
+                 betas=None,
+                 lrs=None,
+                 cycle=None,
+                 report=None,
+                 gpu=True,
+                 random_state=None, 
+                 evaluator=None,
+                 evaluator_class=Evaluator.from_metrics,
+                 debug=False,
+                 silent=False,
+                 save_lowest=False, 
+                 save_highest=False, 
+                 pbar=None,
+                 targetloss=None, 
+                 targettrainloss=None, 
+                 earlystop=False,
+                 post_forwards=None,
+                 annotations={},
+                 validate=True, 
+                 test=False,
+                 labels=None,
+                 halt_notebook=False
+                ):
+        """
+        Constructs a Trainer that will train multiple instances simultaneously while traversing the data,
+        thus being more efficient.
+        
+        The arguments model, losses, optimizers, schedulers, betas, lrs, annotations and labels can either 
+        have one value or a list of values. 
+        The largest list will determine the number of (Co)Trainers that are created.
+        If the count of the list does not match that number, it is assumed to be a single value. The parameters
+        with single values are replicated so that every trainer will use the same value. One exception is
+        that when a model is replicated, a deepcopy is made to ensure that every trainer has their own model.
+        
+        The first trainer will train the first model with the first pair of settings and will hold the 
+        data. The other trainers will be CoTrainer with separate models and settings. The CoTrainer will 
+        share the data, evaluator, cycle, pbar, targetloss, targettrainloss, earlystop, debug, validate, 
+        test, random_state with the lead trainer. The CoTrainers are always instantiated with GPU=True by default
+        since this makes most sense.
+        
+        Args:
+            models: nn.Module or [nn.Module]
+            losses: loss function or [ loss function ]
+            optimizers: str or [ str ] (None)
+            schedulers: str or [ str ] (None)
+            weight_decays: float or [ float ]
+            betas: (float, float) or [(float, float)]
+            lrs: float or [float] or (float, float) or [(float, float)] or [float, float] or [[float, float]]
+            labels: str or [str]
+            annotations: {} or [{}]
+                Since the results are added to a shared resultset, a single annotation dictionary will
+                be assigned to the lead trainer and linked to the cotrainers. That way, if the annotations
+                of the lead traine are modified, it carries to the cotrainers. In all cases,
+                all trainers will register their results with their label as model, which unless specified 
+                will contain the trainer number. This allows to distinguish
+                results between trainers. If a list of annotation dictionaries is provided, these will be
+                used by the trainers in that order.
+            post_forwards: callable or [ callable ] (None)
             
-    def copy(self):
-        if self.databunch is not None:
-            data = [ self.databunch ]
-        else:
-            data = self.train_dl, self.valid_dl
-        return Trainer(self.model, self.loss, 
-                 *self.data, 
-                 metrics=self.metrics, 
-                 optimizer=self._optimizer_class, 
-                 scheduler=self._scheduler_class, 
-                 weight_decay=self.weight_decay, 
-                 betas=self.betas, 
-                 gpu=self.device,
-                 random_state=self.random_state, 
-                 post_forward=self.post_forward)
+        returns: Trainer
+            the lead Trainer, with registered CoTrainer(s) tat can be accessed through Trainer.cotrainers.
+            Calling train on the Trainer with nothing but a number of epochs and a cycle will train all models
+            simultaneously.
+        """
+
+        models, losses, optimizers, schedulers, weight_decays, betas, lrs, labels, post_forwards = \
+            cls._match_multi(models, losses, optimizers, schedulers, weight_decays, betas, lrs, labels, post_forwards)
+
+        if silent:
+            pbar=False
+            
+        if type(annotations) == dict or annotations is None:
+            annotations = [annotations] + [None] * (len(models)-1)
+
+        lead = cls(models[0], losses[0], db=db, train_dl=train_dl, test_dl=test_dl,
+                valid_dl=valid_dl, metrics = metrics, optimizer=optimizers[0], scheduler=schedulers[0], 
+                weight_decay=weight_decays[0], betas=betas[0], lr=lrs[0], cycle=cycle, report=report,
+                gpu=gpu, random_state=random_state, evaluator=evaluator, evaluator_class=evaluator_class,
+                debug=debug, silent=silent, save_lowest=save_lowest, save_highest=save_highest,
+                pbar=pbar, targetloss=targetloss, targettrainloss=targettrainloss, 
+                earlystop=earlystop, post_forward=post_forwards[0], annotation=annotations[0],
+                validate=validate, test=test, label=labels[0], halt_notebook=halt_notebook)
+        
+        for i in range(1, len(models)):
+            lead.cotrain(models[i], losses[i], 
+                optimizer=optimizers[i], scheduler=schedulers[i], 
+                weight_decay=weight_decays[i], betas=betas[i], lr=lrs[i],
+                gpu=True, random_state=random_state, debug=debug,
+                silent=True, save_lowest=save_lowest, save_highest=save_highest,
+                post_forward=post_forwards[i],
+                label=labels[i],
+                annotation=annotations[i])
+        return lead
+
+    @classmethod
+    def _match_multi(cls, *args):
+        count = 1
+        for a in args:
+            if type(a) == list:
+                count = max(count, len(a))
+        r = []
+        for a in args:
+            if type(a) == list:
+                if len(a) == count:
+                    r.append(a)
+                    continue
+            if isinstance(a, nn.Module):
+                rr = [a]
+                for i in range(count-1):
+                    rr.append(copy.deepcopy(a))
+                r.append(rr)
+            else:
+                r.append([a] * count)
+        return r
+                
+    @classmethod
+    def _replicate_param(cls, value, models):
+        if type(value) == list or type(value) == tuple:
+            assert len(value) == len(models), f'value {value} does not match models {models} in size'
+            return value
+        return [value] * len(models)
     
     @property
-    def data(self):
-        if self.databunch is not None:
-            return [ self.databunch ]
-        else:
-            try:
-                return self.train_dl, self.valid_dl, self.test_dl
-            except:
-                return self.train_dl, self.valid_dl
+    def _conf_validate_annotation(self):
+        return self.__conf_validate_annotation
     
-    @data.setter
-    def data(self, data):
-        """
-        Changes the dataset that is used by the trainer
-        
-        Arguments:
-            data: databunch or a list of iterables (DataLoaders)
-                a databunch is an object that has a train_dl, valid_dl,
-                and optionally test_dl property.
-                otherwise, a list of iterables can also be given. 
-                Most often, these iterables are PyTorch DataLoaders that 
-                are used to iterate over the respective datasets
-                for training and validation.
-        """
+    @_conf_validate_annotation.setter
+    def _conf_validate_annotation(self, value):
+        self.__conf_validate_annotation = value
         try:
-            iter(data)
+            del self.__validate_annotation
+        except: pass
+    
+    @property
+    def label(self):
+        if self._label is None:
+            return self.model.__class__.__name__
+        return self._label
+    
+    @label.setter
+    def label(self, value):
+        self._label = value
+        try:
+            del self.__validate_annotation
+        except: pass
+    
+    @property
+    def _validate_annotation(self):
+        try:
+            return self.__validate_annotation
         except:
-            data = data,
-        if len(data) == 0:
-            raise TypeError('You must specify a data source')
-        elif len(data) == 1:
-            try:
-                data[0].train_dl
-                data[0].valid_dl
-                self.databunch = data[0]
-            except:
-                raise TypeError('A valid "databunch" must have train_dl and valid_dl properties, like a Databunch')
-        elif len(data) < 4:
-            try:
-                _ = iter(data[0])
-                self.train_dl = data[0]
-            except TypeError:
-                raise TypeError('The first data source must be iterable, preferably a DataLoader that provide an X and y')
-            try:
-                _ = iter(data[1])
-                self.valid_dl = data[1]
-            except TypeError:
-                raise TypeError('The second data source must be iterable, preferably a DataLoader that provide an X and y')
-            if len(data) > 2:
-                try:
-                    _ = iter(data[2])
-                    self.test_dl = data[2]
-                except TypeError:
-                    raise TypeError('The third data source must be iterable, preferably a DataLoader that provide an X and y')
-            else:
-                self.test_dl = data[1]
-        else:
-            raise TypeError('You must specify a data source. Either a databunch or a set of max. 3 dataloaders')
+            self.__validate_annotation = dict(self._conf_validate_annotation)
+            return self.__validate_annotation
+            
+    def copy(self):
+        return Trainer(self.model, 
+                       self.loss, 
+                       train_dl = self.train_dl,
+                       valid_dl = self.valid_dl,
+                       test_dl = self.test_dl,
+                       db = self.databunch,
+                       metrics=self.metrics, 
+                       optimizer=self._optimizer_class, 
+                       scheduler=self._scheduler_class, 
+                       weight_decay=self.weight_decay, 
+                       betas=self.betas, 
+                       gpu=self.device,
+                       random_state=self.random_state, 
+                       post_forward=self.post_forward,
+                       cycle=self.cycle_length,
+                       report=self.report,
+                       evaluator=self.evaluator.clone(),
+                       debug=self._debug,
+                       silent=self.silent,
+                       save_lowest = self._conf_save_lowest,
+                       save_highest = self._conf_save_highest,
+                       targetloss=self.targetloss, 
+                       targettrainloss=self.targettrainloss, 
+                       earlystop=self._conf_earlystop,
+                       annotation=self._conf_validate_annotation,
+                       halt_notebook=self._halt_notebook,
+                       test=self._conf_test,
+                       validate=self._conf_validate,
+                       label=self.label
+                      )
+    
+    @property
+    def databunch(self):
+        try:
+            return self._databunch
+        except: pass
 
+    @databunch.setter
+    def databunch(self, value):
+        try:
+            self.train_dl = value.train_dl
+            self.valid_dl = value.valid_dl
+            self.test_dl = value.test_dl
+            self._databunch = value
+        except:
+            raise TypeError('A valid "databunch" must have train_dl and valid_dl properties, like a Databunch')
         
     def _set_post_forward(self, post_forward, model, loss):
         if post_forward:
@@ -364,24 +628,36 @@ class Trainer:
                 except: pass
         if not self.silent:
             print('Warning, assuming no post_forward is needed (unknown loss function). Pass post_forward=False to suppress this warning.')
-                    
-    def reset_evaluator(self):
-        try:
-            del self._evaluator
-        except: pass
-        self.epochid = 0
-                    
+               
     @property
     def evaluator(self):
         """
-        The (PipeTorch) evaluator that is used to log training progress
+        The (PipeTorch) evaluator that is used to record training progress
         """
         try:
             return self._evaluator
         except:
-            self._evaluator = Evaluator(self, *self.metrics)
+            self._evaluator = self.evaluator_class(self, *self.metrics, label=self.label)
             return self._evaluator
-            
+       
+    @evaluator.setter
+    def evaluator(self, value):
+        self._evaluator = value
+
+    def last(self):
+        return self.evaluator.last()
+    
+    def last_to_dict(self, *metrics, prefix=''):
+        return self.evaluator.last_to_dict(*metrics, prefix=prefix)
+    
+    def to_dict(self, *metrics, prefix=''):
+        """
+        returns the training results in a dictionary form
+        { epoch: {phase_metric:value} }, or see the 
+        description in EvaluatorResults for more options.
+        """
+        return self.evaluator.to_dict(*metrics, prefix=prefix)        
+        
     def __repr__(self):
         return 'Trainer( ' + repr(self.model) + ')'
        
@@ -400,51 +676,64 @@ class Trainer:
         try:
             return self._device
         except:
+            self._device = None
             if self._gpu is False:
-                if not self.silent:
-                    print('Working on cpu, note that when training a big network you should train on GPU if available.')
                 self._device = torch.device('cpu')
             elif type(self._gpu) == int:
                 assert self._gpu < torch.cuda.device_count(), f'You must choose a number of an existing GPU, {self._gpu} is too high. Use !nvidia-smi to inspect which GPU\'s there are and what theri current load is.'
-                if not self.silent:
-                    print(f'Manually selected cuda:{self._gpu}. When training is slower than expected, consider switching GPU.')
                 self._device = torch.device(f'cuda:{self._gpu}')
-            else:
-                try:
-                    import GPUtil
-                except:
-                    assert False, 'You must install GPUtil to use gpu=True'
-                try:
-                    d = GPUtil.getAvailable(order = 'memory', limit = 1, maxLoad = 0.7, maxMemory = 0.8, includeNan=False, excludeID=[], excludeUUID=[])
-                    d = None if len(d) == 0 else d[0]
-                    if d is None:
-                        if not self.silent:
-                            print('All gpu\'s are busy, space must be freed-up by closing notebooks. Using CPU.')
-                        self._device = torch.device('cpu')
-                    else:
-                        self._device = torch.device(f'cuda:{d}')
-                        try:
-                            if self._model.device != self._device and not self.silent:
-                                print(f'Will switch training to cuda:{d}.')
-                        except:
-                            if not self.silent:
-                                print(f'Training on cuda:{d}.')
-                except:
-                    if not self.silent:
-                        print('Working on cpu because an exception occurred. Note that when training a big network you should train on GPU if available.')
-                    self._device = torch.device('cpu')
+            elif self._gpu == True:
+                device = self._get_first_gpu() or torch.device('cpu')
+                if device is not None and device.type == 'cpu':
+                    if device != self._device:
+                        self._device = device
+                elif device != self._device:
+                    self._device = device
+            if self._device is None:
+                self._device = torch.device('cpu')
             return self._device
         
-    def gpu(self, value=True):
+    def _get_first_gpu(self):
+        try:
+            import GPUtil
+        except:
+            assert False, 'You must install GPUtil to use gpu=True'
+        d = GPUtil.getAvailable(order = 'memory', limit = 1, maxLoad = 0.7, maxMemory = 0.8, includeNan=False, excludeID=[], excludeUUID=[])
+        if len(d) > 0:
+            return torch.device(f'cuda:{d[0]}')
+    
+    @device.setter
+    def device(self, value):
+        self._device = value
+  
+    @property
+    def gpu(self):
+        try:
+            return self._gpu
+        except:
+            self._gpu = True
+            return self._gpu
+        
+    @gpu.setter
+    def gpu(self, value):
         """
         Configure the trainer to train on gpu, see to(device)
         """
-        if self._gpu is not True:
-            self._gpu = value
-            try:
-                del self._device
-            except: pass
+        try:
+            if self._gpu == value and value is not True:
+                return
+        except: pass
+        self._gpu = value
+        try:
+            del self._device
+        except: pass
         
+    def cleanup(self):
+        for t in self.alltrainers:
+            t.to(torch.device('cpu'))
+        gc.collect()
+        #torch.cuda.empty_cache()
+            
     @property
     def metrics(self):
         """
@@ -457,16 +746,37 @@ class Trainer:
         """
         Sets the metric(s) that are collected while training
         """
+        if value is None:
+            value = []
+        else:
+            try:
+                iter(value)
+            except:
+                value = [value]
         try:
-            iter(value)
-            self._metrics = value
-        except:
-            self._metrics = [] if value is None else [value] 
+            if value == self._metrics:
+                return
+        except: pass
+        self._metrics = value
         
     @property
     def epochidstr(self):
-        return f'{self.epochid:>{self._epochspaces}}' if self.cycle >= 1 else f'{self.subepochid:{self._epochspaces+3}.2f}'
+        return f'{self.epochid:>{self._epochspaces}}' if self.report >= 1 else f'{self.subepochid:{self._epochspaces+3}.2f}'
         
+    @property
+    def epochs(self):
+        try:
+            return self.lead_trainer.epochs
+        except: pass
+        try:
+            return self._epochs or 100
+        except:
+            return 100
+        
+    @epochs.setter
+    def epochs(self, value):
+        self._epochs = value
+    
     @property
     def databunch(self):
         """
@@ -517,14 +827,24 @@ class Trainer:
         elif type(lr) is list:
             lr = sorted(lr)
         try:
-            if self.lr == lr:
+            if self._lr == lr:
                 return
         except: pass
         try:
-            del self._optimizer
+            if lr == self._lr:
+                return
         except: pass
+        self.expire_optimizer()
         self._lr = lr
 
+    @property
+    def cycle_length(self):
+        return self._cycle_length or 1
+    
+    @cycle_length.setter
+    def cycle_length(self, value):
+        self._cycle_length = value
+        
     def set_lr(self, lr):
         """
         sets the learning rate without changing the learning rate settings
@@ -532,8 +852,7 @@ class Trainer:
         """
         for param_group in self.optimizer.param_groups:
             param_group['lr'] = lr
-
-
+            
     @property
     def min_lr(self):
         """
@@ -542,10 +861,7 @@ class Trainer:
         try:
             return self.lr[0]
         except:
-            try:
-                return self.lr
-            except:
-                return 1e-2
+            return self.lr
 
     @property
     def max_lr(self):
@@ -573,7 +889,11 @@ class Trainer:
         Sets the weight decay regularization
         only works when the optimizer class supports this.
         """
-        self.del_optimizer()
+        try:
+            if self._weight_decay == value:
+                return
+        except: pass
+        self.expire_optimizer()
         self._weight_decay = value
 
     @property
@@ -589,7 +909,11 @@ class Trainer:
         Sets the betas parameter that is used to instantiate an optimizer
         only works when the optimizer class supports this.
         """
-        self.del_optimizer()
+        try:
+            if self._betas == value:
+                return
+        except: pass
+        self.expire_optimizer()
         self._betas = value
 
     @property
@@ -634,6 +958,7 @@ class Trainer:
             else:
                 f = self._optimizer_class
             self._optimizer = f(self.model.parameters(), lr=self.min_lr)
+            self.scheduler
             return self._optimizer
 
     @optimizer.setter
@@ -641,47 +966,48 @@ class Trainer:
         """
         Sets the optimizer class to use. 
         """
+        try:
+            if self._optimizer_class == value:
+                return
+        except: pass
         self._optimizer_class = value
+        
+    def expire_optimizer(self):
+        try:
+            del self._scheduler
+            del self._trained_batches
+        except: pass        
         try:
             del self._optimizer
-            del self._scheduler
         except: pass
 
-        
-    def del_optimizer(self):
-        try:
-            del self._optimizer
-        except: pass
-        self.del_scheduler()
+    def renew_optimizer(self):
+        self.expire_optimizer()
+        self.scheduler
 
-    def del_scheduler(self):
+    def renew_scheduler(self):
         try:
             del self._scheduler
+            del self._trained_batches
         except: pass
-
-    def scheduler_step(self):
-        try:
-            self.scheduler.step()
-        except ValueError:
-            del self._scheduler
-            self.scheduler.step()
-        
+        self.scheduler
+       
     @property
     def scheduler(self):
         """
         Returns: scheduler that is used to adapt the learning rate
 
-        When you have set a (partial) function to initialze a scheduler, it should accepts
+        When you have set a (partial) function to initialize a scheduler, it should accepts
         (optimizer, lr) as its parameters. Otherwise, one of three standard
         schedulers is used based on the value of the learning rate. If the learning rate is 
         - float: no scheduler is used
         - [max, min]: a linear decaying scheduler is used. 
         - (max, min): a OneCyleLR scheduler is used.
         """
+        self.optimizer 
         try:
             return self._scheduler
         except:
-            #steps = int(round((len(self.train_dl) * self.cycle_epochs)))
             if self._scheduler_class is None:
                 try:
                     self.lr[1]
@@ -708,7 +1034,7 @@ class Trainer:
                 self._scheduler = ConstantLR(self.optimizer, factor,
                                   self._scheduler_epochs)
             elif schedulerclass == OneCycleLR:
-                total_steps = math.ceil(len(self.train_dl) * self.cycle)
+                total_steps = math.ceil(len(self.train_dl) * self.cycle_length)
                 if total_steps > 1:
                     self._scheduler = OneCycleLR(self.optimizer, 
                                       self.max_lr, total_steps=total_steps)
@@ -742,6 +1068,35 @@ class Trainer:
         self._scheduler_class = value
     
     @property
+    def _trained_batches(self):
+        try:
+            return self.__trained_batches
+        except:
+            self.__trained_batches = 0
+            return self.__trained_batches
+    
+    @_trained_batches.setter
+    def _trained_batches(self, value):
+        self.__trained_batches = value
+    
+    @property
+    def _batches_cycle(self):
+        return self.cycle_length * len(self.train_dl)
+    
+    def scheduler_step(self):
+        self.scheduler.step()
+        if self.check_scheduler and self.scheduler._step_count == self.scheduler.total_steps:
+            self.renew_scheduler()
+        else:
+            self._trained_batches += 1
+            if self._trained_batches >= self._batches_cycle:
+                self.renew_scheduler()
+    
+    @property
+    def check_scheduler(self):
+        return self.scheduler and self.scheduler.__class__ == OneCycleLR
+    
+    @property
     def valid_ds(self):
         return self.valid_dl.dataset
 
@@ -754,19 +1109,42 @@ class Trainer:
         return self.test_dl.dataset
 
     @property
+    def train_Xy_cpu(self):
+        for batch in self.train_dl:
+            yield batch
+    
+    @property
+    def valid_Xy_cpu(self):
+        for batch in self.valid_dl:
+            yield batch
+    
+    @property
+    def test_Xy_cpu(self):
+        for batch in self.test_dl:
+            yield batch
+    
+    @property
     def train_Xy(self):
         for batch in self.train_dl:
-            yield [ t.to(self.model.device) for t in batch ]
+            yield self._batch_to(batch)
     
     @property
     def valid_Xy(self):
         for batch in self.valid_dl:
-            yield [ t.to(self.model.device) for t in batch ]
+            yield self._batch_to(batch)
     
     @property
     def test_Xy(self):
         for batch in self.test_dl:
-            yield [ t.to(self.model.device) for t in batch ]
+            yield self._batch_to(batch)
+    
+    def _batch_to(self, batch):
+        if type(batch) == dict:
+            batch = batch.values()
+        *X, y = batch
+        X = ( x.to(self.model.device, non_blocking=True) for x in X )
+        y = y.to(self.model.device, non_blocking=True)
+        return *X, y
     
     @property
     def valid_tensors(self):
@@ -799,7 +1177,6 @@ class Trainer:
     @property
     def test_X(self):
         return self.test_tensors[0]
-
     @property
     def test_y(self):
         return self.test_tensors[-1]
@@ -817,14 +1194,17 @@ class Trainer:
         try:
             if self.device is not self._model.device:
                 self._model.device = self.device
-                self._model.to(self.device)
+                self._model.to(self.device, non_blocking=True)
                 try:
                     del self._optimizer
                 except: pass
+                if self.device.type == 'cpu':
+                    gc.collect()
+                    torch.cuda.empty_cache()
         except:
             try:
                 self._model.device = self.device
-                self._model.to(self.device)
+                self._model.to(self.device, non_blocking=True)
                 #print('change device')
                 try:
                     del self._optimizer
@@ -832,13 +1212,85 @@ class Trainer:
             except: pass
         return self._model
 
+    def to(self, device):
+        self._model.device = device
+        self._model.to(device, non_blocking=True)
+        self.evaluator.reset()
+        self.expire_optimizer()
+        return self._model
+    
+    @property
+    def model_size(self):
+        """
+        Returns the expected model size in bytes. The actual amount of memory occupied will be much greater,
+        since an optimizer in general will triple the size used and there is also memory needed to compute the
+        graph and for CUDA overhead.
+        """
+        try:
+            return self._model_size
+        except:
+            self._model_size = 0
+            for param in self.model.parameters():
+                self._model_size += param.nelement() * param.element_size()
+            return self._model_size
+        
+    @property
+    def report(self):
+        if self._report is None:
+            if self.lead_trainer is not None:
+                return self.lead_trainer.report
+            else:
+                return self.cycle_length or 1
+        return self._report
+    
+    @report.setter
+    def report(self, value):
+        self._report = value
+    
+    @property
+    def reports(self):
+        """
+        Returns: int
+            The number of reported epochs, which is typically the number of finished
+            cycles.
+        """
+        return len(self.evaluator.results.epoch.unique())
+    
+    @property
+    def cotrainers(self):
+        try:
+            return self._cotrainers
+        except:
+            self._cotrainers = []
+            return self._cotrainers
+    
+    @property
+    def multiple_trainers(self):
+        return len(self.cotrainers) > 0 or type(self) == CoTrainer
+    
+    @property
+    def alltrainers(self):
+        try:
+            return self._alltrainers
+        except:
+            self._alltrainers = [self] + self.cotrainers
+            return self._alltrainers
+    
+    def register_cotrainer(self, cotrainer):
+        assert type(cotrainer) == CoTrainer and cotrainer.lead==self, \
+            'Can only assign cotrainers of the CoTrainer class that use this trainer as lead'
+        self.cotrainers.append(cotrainer)
+        try:
+            del self._alltrainers
+        except: pass
+    
     @model.setter
     def model(self, value):
         self._model = value
+        self.expire_optimizer()
         try:
-            del self._optimizer
+            del self._model_size
         except: pass
-        self.epochid = 0
     
     def parameters(self):
         """
@@ -886,7 +1338,6 @@ class Trainer:
             outputs that are returned by first the forward pass on
             the model.
         """
-        X = [ x.to(self.model.device) for x in X ]
         if self._debug:
             self.lastx = X
             self.lastyfw = self.model(*X)
@@ -910,7 +1361,12 @@ class Trainer:
             the model and optionally a post_forward for classification
             tasks
         """
-        self.post_forward(self.forward(*X))
+        def to_tensor(X):
+            return X if isinstance(X, torch.Tensor) else torch.Tensor(X)
+        
+        X = [ to_tensor(x).to(self.model.device, non_blocking=True) for x in X ]
+        with torch.no_grad():
+            return self.post_forward(self.forward(*X))
 
     def post_forward(self, y):
         """
@@ -931,7 +1387,8 @@ class Trainer:
 
     @property
     def subepochid(self):
-        return self.epochid + self.batch / len(self.train_dl)
+        r = (self.epochid + self.batch / len(self.train_dl))
+        return round(r / self.report) * self.report
     
     def list_commits(self):
         """
@@ -939,6 +1396,72 @@ class Trainer:
         or after training.
         """
         return self._commit.keys()
+
+    def list_models(self, folder=None, hash=None, filename=None, extension=None):
+        """
+        Returns a list of the path of (possibly) compatible stored files.
+        
+        Normally the hash_code of the model is used to scan for 
+        possible matches, but in case there are multiple matches
+        and additional (partial) filename can be used for matching.
+        
+        Args:
+          folder: str (None)
+            the folder to search for files, or None for the current folder
+          filename: str (None)
+            the filename to load, can also be the start of a filename,
+            or if True the label (by default the model name) is used to
+            find a matching filename
+          hash: bool (True)
+            a hashcode is used based on the model parameter sizes to match
+            only files with compatible parameter shapes. If only one such 
+            file is found, the use of filename is ignored.
+          extension: str (None)
+            when None, an extension .torch is used. Alternatively,
+            the extension can be given
+        """
+        extension = extension or 'torch'
+        folder = folder or '.'
+        if filename is True:
+            filename = self.label
+        if type(filename) == str:
+            flist = [ p for p in Path(folder).glob(f'{filename}') if p.is_file() ]
+            if len(flist) == 0:
+                flist = [ p for p in Path(folder).glob(f'{filename}.{extension}') if p.is_file() ]
+            if len(flist) == 0:
+                flist = [ p for p in Path(folder).glob(f'{filename}*.{extension}') if p.is_file() ]
+        if hash is True:
+            hash = self._model_hash()
+        if hash is not None:
+            hlist = [ p for p in Path(folder).glob(f'*_{hash}*.{extension}') if p.is_file() ]
+            try:
+                inter = set(flist).intersection(set(hlist))
+                if len(inter) == 1:
+                    return list(inter)
+            except: pass
+            if len(hlist) == 1:
+                return hlist
+        return flist
+
+    def purge_models(self, folder=None, hash=True, filename=None):
+        for f in self.list_models(folder, hash=hash, filename=filename):
+            Path(f).unlink()
+    
+    def purge_train(self, folder=None, hash=True, filename=None):
+        for f in self.list_models(folder, hash=hash, filename=filename, extension='train'):
+            Path(f).unlink()
+    
+    def list_train(self, folder=None, hash=True, filename=None, extension='train'):
+        r = []
+        for f in self.list_models(folder, hash=hash, filename=filename, extension=extension):
+            data = torch.load(ftr)
+            r.append((f.parts[-1], data['label'], data['metrics'], data['epoch'], 
+                     data['model_params'], data['validloss'], data['validmetric'],
+                     data['lr'], data['weight_decay'], data['torch_version'],
+                     data['optimizer'] is not None))
+        return pd.DataFrame(r, columns=['filename', 'label', 'metrics', 'epoch', 'params',
+                                       'valid_loss', 'valid_metric', 'lr',
+                                       'weight_decay', 'torch_version', 'has_opt'])
 
     def commit(self, label):
         """
@@ -949,29 +1472,39 @@ class Trainer:
             label: str
                 The key to save the model under
         """        
-        model_state = copy.deepcopy(self.model.state_dict())
-        for key, value in model_state.items():
-            value = value.cpu()
-        optim = copy.deepcopy(self.optimizer)
-        optimizer_to(optim, torch.device('cpu'))
-        optimizer_state = optim.state_dict()
-        self._commit[label] = (model_state, optimizer_state, self.subepochid, self.evaluator.results.clone())
-
-    def _model_filename(self, folder=None, filename=None, extension=None):
-        if folder is None:
-            folder = '.'
-        if filename is not None:
-            path = f'{folder}/{filename}'
-        else:
-            path = f'{folder}/{self.model.__class__.__name__}'
-        if '.pyt' not in path:
-            if extension is None:
-                return f'{path}.pyt{torch.__version__}'
-            else:
-                return f'{path}.{extension}'
-        return path
+        self._commit[label] = self.state_dict()
         
-    def save(self, folder=None, filename=None, extension=None):
+    def _model_hash(self):
+        """
+        Generate a hash code based on the parameter shape of the model.
+        """
+        return hashlib.blake2b(self._model_params().tobytes(), digest_size=20).hexdigest()
+        
+    def _model_params(self):
+        return np.concatenate([ torch.tensor(p.shape).numpy() 
+                              for p in self.model.parameters()])
+            
+    def _model_filename(self, folder=None, hash=True, filename=True, extension=None, epoch=False):
+        if folder is None:
+            path = './'
+        elif folder[-1] != '/':
+            path = f'{folder}/'
+        else:
+            path = folder
+        if filename is True:
+            path += self.label
+        elif filename is not None:
+            return f'{path}{filename}'
+        if hash:
+            path = f'{path}_{self._model_hash()}'
+        if epoch:
+            if self.batch == 0:
+                path = f'{path}_epoch{self.epochid}'
+            else:
+                path = f'{path}_epoch{self.subepochid:0.2f}'
+        return f'{path}.{extension or "torch"}'
+        
+    def save_model(self, folder=None, hash=True, filename=True, extension='torch', epoch=False):
         """
         Saves a (trained) model to file. This will only save the model parameters. To load the model, you will
         first have to initialize a model with the same configuration, and then use `Trainer.load(path)` to load
@@ -980,16 +1513,90 @@ class Trainer:
         Aruments:
             folder: str (None)
                 folder to save the model, default is the current folder
-            filename: str (None)
+            filename: str (True)
                 the basename of the saved file, default is the classname
             extension: str (None)
                 the extension of the saved file, default is pyt with the pytorch version name
         """
-        path = self._model_filename(folder, filename, extension)
+        path = self._model_filename(folder=folder, hash=hash, filename=filename, extension=extension, epoch=epoch)
         torch.save(self.model.state_dict(), path)
         print(f'Saved the model as {path}')
         
-    def load(self, folder=None, filename=None, extension=None):
+    def save(self, folder=None, hash=True, filename=True, extension='train', epoch=True, optim=False):
+        """
+        Saves the trainer state to file, including model parameters, optimizer, current
+        epoch and training history. 
+        
+        The saved state can be loaded to continue training from the same point. 
+        For this, a trainer must be instantiated with an instance of the same class,
+        instantiated dataloaders, the same loss function, metrics, etc. Because these
+        cannot be inferred from the data.
+        
+        Arguments:
+            folder: str (None)
+                folder to save the model, default is the current folder
+            filename: str (None)
+                the basename of the saved file, default is the classname
+            extension: str ('train')
+                the extension of the saved file
+            optim: bool (False)
+                If True, the optimizer state is also saved, this roughly triples 
+                the size of the saved file, but allows to resume training
+                from the exact same state.
+        """
+        path = self._model_filename(folder=folder, hash=hash, filename=filename, extension=extension, epoch=epoch)
+        torch.save(self.state_dict(optim=optim), path)
+        if not self.silent:
+            print(f'Saved the model as {path}')
+        
+    def state_dict(self, optim=False):
+        """
+        Returns a dictionary with the current trainer state. 
+        
+        The state includes
+        information that may help to recognize a saved train state, such as
+        the pytorch version, shapes over the model parameters, epoch, label, 
+        metrics, last validloss and validmeric.
+        
+        Args:
+            optim: bool (False)
+                if True, the optimizer state is included. This often triples the size
+                of the saved state but can allows to resume training in the exact same
+                state.
+        """
+        metrics = [ pickle.dumps(f) for f in self.evaluator.metrics ]
+        try:
+            results = self.evaluator.results
+            results = results[results.label == self.label]
+            validloss = results.value[results.metric == 'loss'].iloc[-1]
+            if len(metrics) > 0 and results is not None:
+                validmetric = results.value[results.metric == metrics[0]].iloc[-1]
+            else:
+                validmetric = None
+            results = results.to_csv()
+        except:
+            results = None
+            validmetric = None
+            validloss = None
+
+        model = { k: v.cpu() for k, v in self.model.state_dict().items() }
+        opt = self.optimizer.state_dict() if optim else None
+        return {'model_params': self._model_params(),
+                'model': model,
+                'torch_version': torch.__version__,
+                'optimizer': opt, 
+                'epoch': self.epochid, 
+                'optimizer_class' : self._optimizer_class,
+                'results': results,
+                'betas': self.betas, 
+                'weight_decay': self.weight_decay, 
+                'lr': self.lr,
+                'label': self.label, 
+                'metrics': metrics,
+                'validloss': validloss,
+                'validmetric': validmetric}
+        
+    def load_model(self, folder=None, hash=False, filename=True, extension='torch'):
         """
         Load a saved (trained) model from file. For this to work, the model for this trainer has to be configured
         in the exact same way as the model that was saved. This will only load the model parameters.
@@ -997,13 +1604,73 @@ class Trainer:
         Aruments:
             folder: str (None)
                 folder to save the model, default is the current folder
-            filename: str (None)
+            filename: str (True)
                 the basename of the saved file, default is the classname
             extension: str (None)
                 the extension of the saved file, default is pyt with the pytorch version name
         """
-        self.motradel.load_state_dict(torch.load(self._model_filename(folder, filename, extension)))
+        files = self.list_models(folder=folder, hash=hash, filename=filename, extension=extension)
+        assert len(files) > 0, 'No matching file found'
+        assert len(files) < 2, f'Multiple matching files found, use filename= to distinguish between {files}'
+        data = torch.load(files[0])
+        try:
+            self.model.load_state_dict(data)
+        except:
+            raise ValueError('Failed to load the data in the model, perhaps the model has changed?')
         
+    def load(self, folder=None, hash=False, filename=True, extension='train'):
+        """
+        Load a saved trainer state from file. 
+        
+        Typically a .train file that was saved using Trainer.save. 
+        
+        This trainer has te be initialized with a model with matching
+        parameters. To continue training you wil
+        trainer is initialized with the same model class and optimizer class 
+        (the parameters must match). The continue training from the same point, the
+        trainer must also be seeded with dataloaders and configured with the same
+        metrics.
+        
+        Aruments:
+            folder: str (None)
+                folder to save the model, default is the current folder
+            filename: str (None)
+                the basename of the saved file, default is the classname
+                if filename True, the label (or model name) of this trainer is used
+                to look for matching files
+            extension: str ('.train')
+                the extension of the saved file, default is pyt with the pytorch version name
+        """
+        files = self.list_models(folder=folder, hash=hash, filename=filename, extension=extension)
+        assert len(files) > 0, 'No matching file found'
+        assert len(files) < 2, 'Multiple matching files found, use filename='
+        data = torch.load(files[0])
+        self.load_state_dict(data)
+        
+    def load_state_dict(self, state):
+        metrics = []
+        for f in state['metrics']:
+            try:
+                metrics.append(pickle.loads(f))
+            except:
+                raise ValueError(f"Cannot load training session because the metric {f} is not defined")
+        assert (state['model_params'] == self._model_params()).all(), \
+            'The parameters shapes of the model do not match the parameter shapes of the stored file'
+        self.model.load_state_dict(state['model'])
+        self.epochid = int(math.ceil(state['epoch']))
+        self.betas = state['betas']
+        self.weight_decay = state['weight_decay']
+        self.lr = state['lr']
+        self.optimizer=state['optimizer_class']
+        if state['optimizer'] is not None:
+            self.optimizer.load_state_dict(state['optimizer'])
+        if type(self) is not CoTrainer:
+            self.metrics = metrics
+        if state['results']:
+            results = pd.read_csv(StringIO(state['results']))
+            self.evaluator.appendresults(results)
+        self.label = state['label']
+    
     def to_trt(self):
         """
         Converts the (trained) model into a TRT model that can be used on a Jetson
@@ -1012,11 +1679,10 @@ class Trainer:
             The converted model
         """
         from torch2trt import torch2trt
-        x = next(iter(self.train_Xy))[0]
-        print(x.shape)
+        x = next(iter(self.train_Xy))[1]
         return torch2trt(self.model, [x])
         
-    def save_trt(self, folder=None, filename=None, extension='trt'):
+    def save_trt(self, folder=None, hash=True, filename=True, extension='trt'):
         """
         Converts the (trained) model to TRT and saves it.
         
@@ -1028,12 +1694,12 @@ class Trainer:
             extension: str ('trt')
                 the extension of the saved file
         """
-        path = self._model_filename(folder, filename, extension)
+        path = self._model_filename(folder=folder, hash=hash, filename=filename, extension=extension)
         torch.save(self.to_trt().state_dict(), path)
         if not self.silent:
             print(f'Saved the TRT model as {path}')
         
-    def save_onnx(self, folder=None, filename=None, extension='onnx'):
+    def save_onnx(self, folder=None, hash=True, filename=True, extension='onnx'):
         """
         Converts the (trained) model to ONNX and saves it.
         
@@ -1045,11 +1711,11 @@ class Trainer:
             extension: str ('onnx')
                 the extension of the saved file
         """
-        path = self._model_filename(folder, filename, extension)
-        x = next(iter(self.train_Xy))[0][:1]
+        path = self._model_filename(folder=folder, filename=filename, hash=hash, extension=extension)
+        x = next(iter(self.train_Xy))[1][:1]
         torch.onnx.export(self.model, x, path, verbose=True)
         if not self.silent:
-            print(f'Saved the ONNX model as {path}')
+            print(f'Savfed the ONNX model as {path}')
         
         
     def revert(self, label):
@@ -1063,13 +1729,7 @@ class Trainer:
                 The key under which the model was commited
         """
         if label in self._commit:
-            model_state, optimizer_state, self.epochid, self.evaluator.results = self._commit.pop(label)
-            for key, value in model_state.items():
-                value.to(self.device)
-            self.model.load_state_dict(model_state)
-            self.del_optimizer()       
-            self.optimizer.load_state_dict(optimizer_state)
-            optimizer_to(self.optimizer, self.device)
+            self.load_state_dict(self._commit.pop(label))
         else:
             print('commit point {label} not found')
     
@@ -1084,14 +1744,7 @@ class Trainer:
                 The key under which the model was commited
         """
         if label in self._commit:
-            model_state, optimizer_state, self.epochid, self.evaluator.results = self._commit[label]
-            self.epochid = math.ceil(self.epochid)            
-            for key, value in model_state.items():
-                value.to(self.device)
-            self.model.load_state_dict(model_state)
-            self.del_optimizer()            
-            self.optimizer.load_state_dict(optimizer_state)  
-            optimizer_to(self.optimizer, self.device)
+            self.load_state_dict(self._commit[label])
         else:
             print('commit point {label} not found')
 
@@ -1100,7 +1753,6 @@ class Trainer:
         Resets the cached results, for tuning purposes.
         """
         self.reset_model()
-        self.reset_evaluator()
             
     def remove_checkpoint(self, label):
         """
@@ -1183,17 +1835,20 @@ class Trainer:
             weighted average loss over the given dataloader/set.
         """
         if not dl:
-            dl = self.valid_Xy
-        losses = []
+            dl = self.valid_Xy_cpu
+        meanloss = Mean(device=self.device)
         leny = 0
-        for *X, y in dl:
-            if self._debug:
-                self.lasty = y
-            y_pred = self.forward(*X)
-            l = self.loss(y_pred, y)
-            losses.append(l.item() * len(y))
-            leny += len(y)
-        return sum(losses) / leny
+        with self.eval_mode:
+            for batch in dl:
+                leny = len(batch[0])
+                batch = self._batch_to(batch)
+                *X, y = batch
+                if self._debug:
+                    self.lasty = y
+                y_pred = self.forward(*X)
+                l = self.loss(y_pred, y)
+                meanloss.update(l, weight=leny)
+        return meanloss.compute()
 
     def validate_loss(self):
         """
@@ -1201,7 +1856,7 @@ class Trainer:
         the data that is provided.
         
         """
-        return self.loss_dl(self.valid_Xy)
+        return self.loss_dl(self.valid_Xy_cpu)
 
     @property
     def eval_mode(self):
@@ -1218,7 +1873,28 @@ class Trainer:
                 return self.trainer.model
             def __exit__(self, type, value, traceback):
                 torch.set_grad_enabled(self.prev)
-                self.trainer.model.train()
+                if self.prev:
+                    self.trainer.model.train()
+                else:
+                    self.trainer.model.eval()
+        return CM(self)
+
+    @property
+    def co_eval_mode(self):
+        """
+        A ContextManager to put the model in evaluation mode
+        """
+        class CM(object):
+            def __init__(self, trainer):
+                self.trainer = trainer
+            def __enter__(self):
+                for t in self.trainer.alltrainers:
+                    t.model.eval()
+                self.prev = torch.is_grad_enabled()
+                torch.set_grad_enabled(False)
+                return self.trainer.model
+            def __exit__(self, type, value, traceback):
+                torch.set_grad_enabled(self.prev)
         return CM(self)
 
     @property
@@ -1239,9 +1915,56 @@ class Trainer:
                 self.trainer.model.eval()
         return CM(self)
 
-    def compute_metrics(self, y, y_pred):
-        return self.evaluator.compute_metrics(y, y_pred)
+    @property
+    def co_train_mode(self):
+        """
+        A ContextManager to put the model in training mode
+        """
+        class CM(object):
+            def __init__(self, trainer):
+                self.trainer = trainer
+            def __enter__(self):
+                for t in self.trainer.alltrainers:
+                    t.model.train()
+                self.prev = torch.is_grad_enabled()
+                torch.set_grad_enabled(True)
+                return self.trainer.model
+            def __exit__(self, type, value, traceback):
+                torch.set_grad_enabled(self.prev)
+        return CM(self)
     
+    def reset_metrics(self):
+        self.evaluator.reset_metrics()
+    
+    def _test_finish(self):
+        self._last_test_metrics = self.evaluator.compute_test_metrics()
+        self._store_metrics(self._last_test_metrics, 'test')
+        return self._last_test_metrics
+    
+    def _validate_finish(self):
+        self._last_valid_metrics = self.evaluator.compute_valid_metrics()
+        self._store_metrics(self._last_valid_metrics, 'valid')
+        return self._last_valid_metrics
+    
+    def _train_finish(self):
+        self._last_train_metrics = self.evaluator.compute_train_metrics()
+        self._store_metrics(self._last_train_metrics, 'train')
+        return self._last_train_metrics
+    
+    def _validate_accumulate(self, *X, y, pbar):
+        loss, y_pred = self._loss_forward_xy(*X, y=y)
+        self.evaluator.accumulate_valid_metrics(y, y_pred, loss)
+        if pbar is not False:
+            if pbar is not None:
+                pbar.update(self.valid_dl.batch_size)
+        
+    def _test_accumulate(self, *X, y, pbar):
+        loss, y_pred = self._loss_forward_xy(*X, y=y)
+        self.evaluator.accumulate_test_metrics(y, y_pred, loss)
+        if pbar is not False:
+            if pbar is not None:
+                pbar.update(self.test_dl.batch_size)
+        
     def _validate(self, pbar=None):
         """
         Run the validation set (in evaluation mode) and store the loss and metrics into the evaluator.
@@ -1250,64 +1973,28 @@ class Trainer:
             pbar: tqdm progress bar (None)
                 if not None, progress is reported on the progress bar
                 
-            log: dict
-                additional labels to log when storing the results in the evaluator.
-                
         Returns: float
             weighted average loss over the validation set
         """
-        epochloss = 0
-        n = 0
-        epoch_y_pred = []
-        epoch_y = []
 
         with self.eval_mode:
             for *X, y in self.valid_Xy:
-                loss, y_pred = self._loss_forward_xy(*X, y=y)
-                epochloss += loss.item() * len(y_pred)
-                n += len(y_pred)
-                epoch_y_pred.append(to_numpy(y_pred))
-                epoch_y.append(to_numpy(y))
-                if pbar is not None and pbar is not False:
-                    pbar.update(self.valid_dl.batch_size)
-            epochloss /= n
-            epoch_y = np.concatenate(epoch_y, axis=0)
-            epoch_y_pred = np.concatenate(epoch_y_pred, axis=0)
-        return epochloss, epoch_y, epoch_y_pred
+                self._validate_accumulate(*X, y=y, pbar=pbar)
     
-    def _validate_store(self, epochloss, epoch_y, epoch_y_pred, log={}):
+    def _store_metrics(self, accumulated_metrics, phase):
         """
         store the validation metrics
         
         returns: dict
             evaluation metrics
         """
-        metrics = self.evaluator._store_metrics(epoch_y, epoch_y_pred, 
-                                                annot={'phase':'valid', 'epoch':self.subepochid}, **log)
-        self.evaluator._store_metric('loss', epochloss, 
-                                     annot={'phase':'valid', 'epoch':self.subepochid}, **log)
-        return metrics
+        metrics = self.evaluator._store_accumulated_metrics(accumulated_metrics, 
+                                                annot={'phase':phase, 'epoch':self.subepochid}, **self._validate_annotation)
 
-    def validate(self, pbar = None):
-        epochloss, epoch_y, epoch_y_pred = self._validate(pbar)
-        metrics = self.evaluator.compute_metrics(epoch_y, epoch_y_pred)
-        metrics['loss'] = epochloss
-        return metrics
-    
     def test(self):
-        """
-        Compute the metrics over the test set. 
-        Requires a test_dl or databunch with a test_dl to be set on this Trainer.
+        self._test()
+        return self._test_finish()
         
-        Returns: {}
-            a dictionary with the computed metrics over the testset
-        """
-
-        epochloss, epoch_y, epoch_y_pred = self._test()
-        metrics = self.compute_metrics(epoch_y, epoch_y_pred)
-        metrics['loss'] = epochloss
-        return metrics
-    
     def _test(self, pbar=None):
         """
         Run the test set (in evaluation mode) and store the loss and metrics into the evaluator.
@@ -1317,38 +2004,24 @@ class Trainer:
             pbar: tqdm progress bar (None)
                 if not None, progress is reported on the progress bar
                 
-            log: dict
-                additional labels to log when storing the results in the evaluator.
-                
         Returns: float
             weighted average loss over the validation set
         """
-        epochloss = 0
-        n = 0
-        epoch_y_pred = []
-        epoch_y = []
-
         with self.eval_mode:
             for *X, y in self.test_Xy:
-                loss, y_pred = self._loss_forward_xy(*X, y=y)
-                epochloss += loss.item() * len(y_pred)
-                n += len(y_pred)
-                epoch_y_pred.append(to_numpy(y_pred))
-                epoch_y.append(to_numpy(y))
-                if pbar is not None and pbar is not False:
-                    pbar.update(self.test_dl.batch_size)
-            epochloss /= n
-            epoch_y = np.concatenate(epoch_y, axis=0)
-            epoch_y_pred = np.concatenate(epoch_y_pred, axis=0)
-        return epochloss, epoch_y, epoch_y_pred
+                self._test_accumulate(*X, y=y, pbar=pbar)
+        
+    def _train_batch_no_scheduler(self, *X, y=None):
+        """
+        See _train_batch
+        """
+        self.optimizer.zero_grad()
+        loss, y_pred = self._loss_xy(*X, y=y)
+        loss.backward()
+        self.optimizer.step()
+        return loss, y_pred
     
-    def _test_store(self, loss, y, y_pred, log={}):
-        metrics = self.evaluator._store_metrics(y, y_pred, 
-                                                    annot={'phase':'test', 'epoch':self.epochid}, **log)
-        self.evaluator._store_metric('loss', loss, annot={'phase':'test', 'epoch':self.epochid}, **log)
-        return metrics
-    
-    def train_batch(self, *X, y=None):
+    def _train_batch(self, *X, y=None):
         """
         Train the model on a single batch X, y. The model should already
         be in training mode.
@@ -1363,11 +2036,21 @@ class Trainer:
             a tuple with the loss for the predictions on X,
             and a tensor with the predicted values
         """
-        self.optimizer.zero_grad()
-        loss, y_pred = self._loss_xy(*X, y=y)
-        loss.backward()
-        self.optimizer.step()
+        loss, y_pred = self._train_batch_no_scheduler(*X, y=y)
+        self.scheduler_step()
         return loss, y_pred
+        
+    def train_epoch(self):
+        self.reset_metrics()
+        with self.train_mode:
+            for self.batch, (*X, y) in enumerate(self.train_Xy):
+                self._train_one_batch(*X, y=y, record=True)
+            return self.evaluator.compute_train_metrics()
+        
+    def valid_epoch(self):
+        with self.eval_mode:
+            self._validate(pbar=None)
+            return self.evaluator.compute_valid_metrics()
         
     def _time(self):
         try:
@@ -1377,8 +2060,10 @@ class Trainer:
         self._start_time = timeit.default_timer()
         return timeit.default_timer() - t
     
-    def cross_validate(self, epochs, lr, cycle=1, silent=True, test=True, earlystop=False, reset_evaluator=True, log={}, debug=False, repeat=1, separate=False, **kwargs):
+    def _cross_validate(self, epochs, lr, cycle=None, report=None, silent=True, test=True, earlystop=False, annotation={}, debug=False, repeat=1, separate=False, **kwargs):
         """
+        broken
+        
         Only works with a Databunch from a DFrame that is configured for n-fold cross validation. 
         The model is trained n times (reinitializing every time), and the average metric is reported 
         over the trials.
@@ -1389,15 +2074,15 @@ class Trainer:
                 convergence requirements are met.
             lr: float, (float, float) or [float, float]
                 the learning rate to use for the optimizer. See lr for train().
-            cycle: int (1)
+            cycle: int (None)
                 the number of epochs in a cycle. At the end of each cycle the validation is run.
             earlystop: int (False)
                 terminates training when the validation loss has not improved for the last
                 earlystop cycles.
             test: bool (False)
                 run the test set every cycle (used for n-fold cross validation)
-            log: {}
-                see train(log), the cross validator extends the log with a folds column.
+            annotation: {}
+                see train(annotation), the cross validator extends the annotation with a folds column.
             **kwargs: passed to train()
         """
         from ..data import Databunch
@@ -1410,10 +2095,11 @@ class Trainer:
         for j in range(repeat):
             for i, data in enumerate(self.databunch.iter_folds()):
                 self.reset_model()
-                self.data = data
-                if reset_evaluator:
-                    self.reset_evaluator()
-                self.train(epochs, lr, cycle=cycle, pbar=False, log=log, 
+                self.train_dl = data.train_dl
+                self.valid_dl = data.valid_dl
+                self.test_dl = data.test_dl
+                self.databunch = data
+                self.train(epochs, lr, cycle=cycle, report=epochs, pbar=False, annotation=annotation, 
                               test=test, silent=silent, earlystop=earlystop, 
                               validate=False, **kwargs)
                 if self.lowest_validtest_loss < losses[i]:
@@ -1422,6 +2108,9 @@ class Trainer:
                     losses[i] = self.lowest_validtest_loss
                     n[i] = len(self.lowest_validtest_y)
                 tq.update(1)
+        self.train_dl = self.databunch.train_dl
+        self.valid_dl = self.databunch.valid_dl
+        self.test_dl = self.databunch.test_dl
         tq.close()
         if separate:
             for y, y_pred, eloss, en in zip(ys, ypreds, losses, n):
@@ -1439,76 +2128,21 @@ class Trainer:
             r = pd.DataFrame([metrics])
         return r   
     
-    def optimize(self, func, *target, n_trials=None, timeout=None, catch=(), callbacks=None, 
-                 gc_after_trial=True, show_progress_bar=False, 
-                 grid=None, n_jobs=1, loadout=[]):
-        """
-        Run n_trials on the given func to optimize settings and hyperparameters. This uses an 
-        extension to the Optuna library tio create a study. This extension allows to define your
-        trial func(trainer, trial) so that you can reuse the configured trainer. 
-        
-        Args:
-            func: callable
-                a function that is called to perform a trail and receives the Trainer and trial object.
-                
-            *target: tuple[str]
-                names of the objective to be optimized in the study. When no targets are
-                given, the targets are set to the 'loss' in combination to all computed
-                metrics. By default, the loss is minimized and the other objectives are
-                maximized, which can be overruled by specifying directions. When there is
-                no metric, this means that 'loss' will be optimized. The specified targets
-                must match the values returned by the trail function. The recommended way
-                to specify these is by returning trainer.optimum().
-                
-            n_trials: int (None)
-                number of trails to perform. When set to None and using grid search,
-                n_trials is set to the number of combinations for all grid search
-                options.
-
-            grid: dict (None)
-                when grid is not None, a grid search is performed over the given values, e.g.
-                grid={lr:[1e-3, 1e-2], batch-size=[32, 64]}
-                
-            loadout: [any] ()
-                The loadout consists of a list values that are passed to your trail function.
-                The number of arguments in the loadout must match the number of
-                positional arguments of the trial function. This allows you to pass
-                a trainer, model, evaluator of any type of value by reference.
-                The string values 'trainer', 'evaluator' and 'model', will be 
-                automatically replaced by the current trainer, evaluator and model.
-                
-            For the other arguments, see Optuna.Study.optimize
-        
-        Returns: Study (extension to Optuna's Study)
-            That contains the collected metrics for the trials
-        """
-        if grid is not None and n_trials is None:
-            n_trials = np.prod( [ len(v) for v in grid.values() ])
-        if grid is not None and len(target) == 0:
-            target = tuple(grid.keys())
-        loadout = [ self if l == 'trainer' else l for l in loadout ]
-        loadout = [ self.evaluator if l == 'evaluator' else l for l in loadout ]
-        loadout = [ self.model if l == 'model' else l for l in loadout ]
-        if len(target) == 0:
-            try:
-                target = ['loss'] + [ m.__name__ for m in self.metrics ]
-            except: pass
-        study = self.study(*target, grid=grid)
-        study.optimize(func, n_trials=n_trials, timeout=timeout, catch=catch, callbacks=callbacks,
-                      gc_after_trial=gc_after_trial, show_progress_bar=show_progress_bar, n_jobs=n_jobs,
-                      loadout=loadout)
-        return study
-    
-    def train(self, epochs, lr=None, cycle=1, save=None, 
+    def train(self, epochs, lr=None, cycle=None, report=None, halt_notebook=None, 
               optimizer=None, scheduler=False, 
               weight_decay=None, betas=None, 
-              save_lowest=False, save_highest=False, silent=False, pbar=None,
+              save_lowest=False, save_highest=False, silent=False, pbar=True,
               targetloss=None, targettrainloss=None, earlystop=False, 
-              validate=True, log={}, test=False, gpu=None):
+              validate=True, annotation={}, test=False, gpu=None, 
+              callback=None, cleanup=True):
         """
         Train the model for the given number of epochs. Loss and metrics
-        are logged during training in an evaluator. If a model was already
+        are recorded during training in an evaluator. If a model was already
         (partially) trained, training will continue where it was left off.
+        
+        When called with only epochs and optionally cycle, train() will train multiple models in one
+        go if there are cotrainers registered to this Trainer. Any other parameter will have to 
+        be set by assigning them to their properties before calling train().
         
         Args:
             epochs: int
@@ -1520,25 +2154,25 @@ class Trainer:
                     use a cyclic annealing learning rate
                     between an upper and lower bound.
                 [upper, lower]: switch the scheduler to Linear Decay and
-                    use a linearly decaying learning rate
+                    ufse a linearly decaying learning rate
                     between an upper and lower bound. 
             
-            cycle: int or float (1)
-                Configures after how many epochs there are in a cycle. 
-                the loss and metrics are logged and reported at the end of every cycle.
-                For training on very large training sets, if cycle is set to a whole integer
-                faction (e.g. cycle=1/10), then validation is done during after that part of
-                every epoch. 
-                The cycle setting is remembered for consecutive calls to train.
+            cycle: int or float (None)
+                Configures after how many epochs the scheduler and optimizer are renewed.
+                For training on very large training sets, cycle can be set to a whole integer
+                faction (e.g. cycle=1/10).
+                None means that the cycle is as large as the number of epochs.
+            
+            report: int/float (None)
+                At the end of this many epochs the model is validated (loss and metrics).
+                For training on very large training sets, report can be set to a whole integer
+                faction (e.g. cycle=1/10).
+                The report setting is remembered for consecutive calls to train.
             
             silent: bool (None)
                 whether to report progress. Note that even when silent=True
-                the metrics are still logged at the end of every cycle.
-            
-            save: str (None)
-                If not None, saves (commits) the model at the end of each cycle
-                under the name 'save'-epochnr
-            
+                the metrics are still logged at the end of every report period.
+                        
             optimizer: PyTorch Optimizer or str (None)
                 Changes the configured optimizer to a PyTorch or custom 
                 optimizer CLASS (not an instance!) that is used during training.
@@ -1554,7 +2188,7 @@ class Trainer:
                 used to adapt the learning rate. Set OneCycleLR or Linear Decay
                 through the learning rate. Otherwise, provide a custom
                 class/function to initialize a scheduler by accepting
-                (optimizer, learning_rate, scheduler_cycle)
+                (optimizer, learning_rate, cycle)
 
             weight_decay: float (None)
                 The weight_decay setting for the optimizer. When set on an
@@ -1573,7 +2207,8 @@ class Trainer:
                 
             earlystop: int (False)
                 terminates training when the validation loss has not improved for the last
-                earlystop cycles. The model will be reverted to the version at the lowest
+                earlystop reported validations. 
+                The model will be reverted to the version at the lowest
                 validation loss.
                                 
             save_lowest: bool (False)
@@ -1581,17 +2216,22 @@ class Trainer:
                 saved/committed as 'lowest' and can be checked out by calling 
                 lowest() on the trainer.
                 
-            log: {}
-                At the end of every cycle, the loss and metrics over the train, valid
-                and optionally test sets are computed and stored in a result set. The
-                values passed in log are stored along with this metrics. Typically, this
+            save_highest: bool (False)
+                when the validation matric is higher than seen before, the model is 
+                saved/committed as 'highest' and can be checked out by calling 
+                highest() on the trainer.
+                
+            annotation: {}
+                At the end of every report period, the loss and metrics over the train, valid
+                and optionally test sets are computed and recorded in a result set. The
+                values passed in annotation are stored along with this metrics. Typically, this
                 is used with a single trainer that is reused for several 'trials' 
                 to analyze how the results changes. Several functions on the resultset
                 allow to 'select' results based on these settings, are generate plots
                 with these settings as 'series'.
                 
             test: bool (False)
-                run the test set every cycle (used for n-fold cross validation)
+                run the test set every report period (used for n-fold cross validation)
                 
             gpu: int/bool (None)
                 when set, reassign training to a GPU/CPU. When set to True, the
@@ -1599,183 +2239,339 @@ class Trainer:
                 to assess the GPU workloads and move the model, but may save time
                 when a better option is found.
                 See trainer.gpu() for more info.
+                
+            halt_notebook: bool (None)
+                When set, at the end of the session Trainer.save() and Trainer.halt_notebook() 
+                will be executed to save the trainer session (including the model) and terminate 
+                the notebook to free resources. 
+                By default (None), the settings for initializing the trainer is used.
+                
+            callback: func(metrics) (None)
+                A callback function f(metrics) -> bool that will be called at the end of every cycle 
+                with a dictionary containing the validation metrics of the last cycle. Typical use cases
+                are to collect metrics, or to terminate/prune training early. The latter can be achieved
+                in a soft way by returning True or throwing an Exception to terminate training.
+                
+            cleanup: bool (True)
+                When True and halt_notebook=False, at the end of the session, the optimizer is removed
+                (freeing op 2/3 memory) and the model is transfered to CPU To release GPU memory.
+                
         """
-        if silent is None:
-            silent = self.silent
-        with silencetrainer(self, silent):
-            self.lowest_validloss = None
-            self.cycle = cycle
-            self._scheduler_start = self.epochid # used by OneCycleScheduler
-            self._scheduler_epochs = epochs
-            self.del_optimizer()
-            self.lr = lr or self.lr
-            if weight_decay is not None and self.weight_decay != weight_decay:
-                self.weight_decay = weight_decay
-            if betas is not None and self.betas != betas:
-                self.betas = betas
-            if optimizer and self._optimizer_class != optimizer:
-                self.optimizer = optimizer
-            if scheduler is not False:
-                self.scheduler = scheduler
-            if gpu is not None:
-                self.gpu(gpu)
-            self._cyclesnotimproved = 0
-            self._lastvalidation = None
-            model = self.model
-            torch.set_grad_enabled(False)
-            maxepoch = self.epochid + epochs
-            self._epochspaces = int(math.log(maxepoch)/math.log(10)) + 1
-            if pbar is None:
-                if test:
-                    self.currentpbar = tqdm_trainer(epochs, cycle, self.train_dl, self.valid_dl, self.test_dl, silent=silent)
+        self.prepare(epochs=epochs, lr=lr, cycle=cycle, report=report,
+              optimizer=optimizer, scheduler=scheduler, 
+              weight_decay=weight_decay, betas=betas, 
+              save_lowest=save_lowest, save_highest=save_highest, silent=silent, 
+              pbar=pbar, targetloss=targetloss, targettrainloss=targettrainloss, 
+              earlystop=earlystop, validate=validate, annotation=annotation, 
+              test=test, gpu=gpu )
+        if halt_notebook is None:
+            halt_notebook = self._halt_notebook
+        cleanup = cleanup and not halt_notebook
+        callback = callback or self._callback
+        with trainsession(self, silence=self.silent, cleanup=cleanup):
+            if not self.silent:
+                if self.device.type == 'cpu':
+                    print('Working on cpu, note that when training a big network you should train on GPU if available.')
                 else:
-                    self.currentpbar = tqdm_trainer(epochs, cycle, self.train_dl, self.valid_dl, silent=silent)
+                    print(f'Working on {self.device.type}:{self.device.index}')
+            if lr is None and self.multiple_trainers and not type(self)==CoTrainer:
+                self._cotrain(epochs, cycle=cycle, report=report)
             else:
-                self.currentpbar = pbar
-            self._time()
-            self._log_reset()
-            check_scheduler = self.scheduler.__class__ == OneCycleLR
-            if cycle < 1:
-                log_batches = np.linspace(0, len(self.train_dl), int(round(1 / self.cycle)) + 1)[1:]
-                log_batches = { int(round(b))-1 for b in log_batches }
-            else:
-                log_batches = { len(self.train_dl)-1 }
-            log_next_epoch = self.epochid + cycle - 1 if cycle > 1 else self.epochid
-            self._log_reset()
-            try:
-                for i in range(epochs):
+                self.reset_metrics()
+                for i in range(self.epochs):
+                    if self._debug:
+                        print(f'train epoch {i}')
                     with self.train_mode:
                         for self.batch, (*X, y) in enumerate(self.train_Xy):
-                            #print(self.cycle, len(self.train_dl), batch, log_batches, log_next_epoch, log_this_epoch)
-                            if check_scheduler and self.scheduler._step_count == self.scheduler.total_steps:
-                                self.del_scheduler()
-                                self.scheduler
-                            loss, y_pred = self.train_batch(*X, y=y)
-                            self.scheduler.step()
-
-                            if self.currentpbar is not None and self.currentpbar is not False:
-                                self.currentpbar.update(self.train_dl.batch_size)
-                            #print(self.epochid, log_next_epoch, batch, log_batches)
-                            if log_next_epoch == self.epochid:
-                                y_pred = self.post_forward(y_pred)
-                                if self._debug:
-                                    self.lastypfw = y_pred                          
-                                self._log_increment(loss, y, y_pred)
-                                if self.batch in log_batches:
-                                    if self.batch == len(self.train_dl) - 1:
-                                        self.batch = 0
-                                        self.epochid += 1
-                                        log_next_epoch = self.epochid + cycle - 1 if cycle > 1 else self.epochid
-                                    validloss, y, y_pred = self._validate(pbar = self.currentpbar)      
-                                    if validate:
-                                        validmetrics = self._validate_store(validloss, y, y_pred, log=log)
-                                        self._log(validloss, validmetrics, log)
-                                        if test:
-                                            testloss, y, y_pred = self._test(pbar=self.currentpbar)
-                                            testmetrics = self._test_store(testloss, y, y_pred, log=log)
-                                    if self.lowest_validloss is None or validloss < self.lowest_validloss:
-                                        if not validate and test:
-                                                testloss, y, y_pred = self._test(pbar=self.currentpbar)
-                                        self.lowest_validloss = validloss
-                                        self.lowest_validtest_loss = testloss if test else validloss
-                                        self.lowest_validtest_y = y
-                                        self.lowest_validtest_y_pred = y_pred
-                                        if save_lowest is not None and save_lowest:
-                                            self.commit('lowest')
-
-                                    if save is not None and save:
-                                        self.commit(f'{save}-{self.epochid}')
-
-                                    if self._check_early_termination(validloss, targetloss, self._current_train_loss, targettrainloss, earlystop):
-                                        self._log_reset()
-                                        raise StopIteration
-                                    self._log_reset()
-                            elif self.batch == len(self.train_dl) - 1:
-                                self.epochid += 1
-            except StopIteration:
-                pass
-            if pbar is None:
+                            self._train_one_batch(*X, y=y, record=self.record_this_epoch)
+                            self.batch = (self.batch + 1) % len(self.train_dl)
+                            if self._check_end_of_report(self.batch):
+                                self._validate(pbar=self.currentpbar)
+                                if self._conf_test:
+                                    self._test(pbar=self.currentpbar)
+                                self._train_finish()
+                                self._validate_finish()
+                                if self._conf_test:
+                                    self._test_finish()
+                                self._report_now()
+                                self.reset_metrics()
+                                self._check_save_lowest()
+                                self._check_save_highest()
+                                if self._check_early_termination():
+                                    break
+                                if callback:
+                                    if callback(self._last_valid_metrics):
+                                        self.terminated = True
+                                        break
+                                        
+                    if self.terminated:
+                        break
+            if self._session_closepbar is True:
                 try:
                     self.currentpbar.close()    
                 except: pass
-    
-    def _log_reset(self):
-        self._epochloss = 0
-        self._n = 0
-        self._epoch_y_pred = []
-        self._epoch_y = []
+            if halt_notebook:
+                print('Saving the/all trainer sessions to disk and halting the notebook to free up resources')
+                print('You can resume this session by instantiating a model and trainer, and calling trainer.load_trainer()')
 
-    def _log_increment(self, loss, y, y_pred):
-        self._epochloss += loss.item() * len(y_pred)
-        self._n += len(y_pred)
-        self._epoch_y_pred.append(to_numpy(y_pred))
-        self._epoch_y.append(to_numpy(y))
+                for t in self.alltrainers:
+                    t.save()
+                self.halt_notebook()
+    
+    @staticmethod
+    def halt_notebook():
+        halt_notebook()
         
+    def _cotrain(self, epochs, cycle=None, report=None):
+        self.bm = BatchManager(self)
+        for t in self.cotrainers:
+            t.prepare(epochs=self.epochs, cycle=cycle, report=report)
+            t.reset_metrics()
+
+        with warnings.catch_warnings():
+            warnings.filterwarnings("ignore", category=UserWarning)
+            for i in range(self.epochs):
+                with self.co_train_mode:
+                    for self.batch, batch in enumerate(self.train_Xy_cpu):
+                        self.batch = (self.batch + 1) % len(self.train_dl)
+                        self.bm.prepare_batch(batch)
+                        for t in self.alltrainers:
+                            t.batch = self.batch
+                            *X, y = self.bm.get_batch_gpu(t)
+                            t.optimizer.zero_grad()
+                            y_pred = t.model(*X)
+                            loss = t.loss(y_pred, y)
+                            loss.backward()
+                            t.optimizer.step()
+                            t.scheduler_step()
+                            if self.currentpbar:
+                                self.currentpbar.update(self.train_dl.batch_size)
+
+                            if self.record_this_epoch:
+                                y_pred = t.post_forward(y_pred)
+                                t.evaluator.accumulate_train_metrics(y, y_pred.detach(), loss.detach())
+
+                        if self._check_end_of_report(self.batch):
+                            with self.co_eval_mode:
+                                self._co_validate(self.bm)
+                                if self._conf_test:
+                                    self._co_test(self.bm)
+                                for t in self.alltrainers:
+                                    t._train_finish()
+                                    t._validate_finish()
+                                    if self._conf_test:
+                                        t._test_finish()
+                                    t.reset_metrics()
+                                    t._check_save_lowest()
+                                    t._check_save_highest()
+                                self._report_now()
+                                if self._check_early_termination():
+                                    return
+
+    def _train_one_batch(self, *X, y, record=True, pbar=None):
+        loss, y_pred = self._train_batch(*X, y=y)
+
+        try:
+            if pbar is not False:
+                if pbar is None:
+                    self.currentpbar.update(self.train_dl.batch_size)
+                else:
+                    pbar.update(self.train_dl.batch_size)
+        except: pass
+        #print(self.epochid, record_next_epoch, batch, record_batches)
+        if record:
+            y_pred = self.post_forward(y_pred)
+            if self._debug:
+                self.lastypfw = y_pred                          
+            self.evaluator.accumulate_train_metrics(y, y_pred.detach(), loss.detach())
+
+    def _co_validate(self, bm):
+        for batchnr, batch in enumerate(self.valid_Xy_cpu):
+            bm.prepare_batch(batch)
+            for t in self.alltrainers:
+                *X, y = bm.get_batch_gpu(t)
+                y_pred = t.model(*X)
+                loss = t.loss(y_pred, y)
+                y_pred = t.post_forward(y_pred)
+                t.evaluator.accumulate_valid_metrics(y, y_pred, loss)
+                if self.currentpbar:
+                    self.currentpbar.update(self.valid_dl.batch_size)
+
+    def _co_test(self, bm):
+        for batchnr, batch in enumerate(self.test_Xy_cpu):
+            bm.prepare_batch(batch)
+            for t in self.alltrainers:
+                *X, y = bm.get_batch_gpu(t)
+                y_pred = t.model(*X)
+                loss = t.loss(y_pred, y)
+                y_pred = t.post_forward(y_pred)
+                t.evaluator.accumulate_test_metrics(y, y_pred, loss)
+                if self.currentpbar:
+                    self.currentpbar.update(self.test_dl.batch_size)
+            
     @property
-    def _current_train_loss(self):
-        return self._epochloss / self._n
-        
-    def _log(self, validloss, validmetrics, log):
-        #self._epochloss /= self._n
-        self._epoch_y = np.concatenate(self._epoch_y, axis=0)
-        self._epoch_y_pred = np.concatenate(self._epoch_y_pred, axis=0)
-        metrics = self.evaluator._store_metrics(self._epoch_y, self._epoch_y_pred, 
-                                                annot={'phase':'train', 'epoch':self.subepochid}, **log)
-        self.evaluator._store_metric('loss', self._current_train_loss, annot={'phase':'train', 'epoch':self.subepochid}, **log)
+    def record_this_epoch(self):
+        return self.record_next_epoch == self.epochid + 1
+    
+    def _check_end_of_report(self, batchnr):
+        if batchnr in self.record_batches:
+            if self.record_next_epoch == self.epochid + 1 and batchnr == 0:
+                if batchnr == 0:
+                    for t in self.alltrainers:
+                        t.epochid += 1
+                    self.record_next_epoch = self.epochid + self.report if self.report >= 1 else self.epochid + 1
+                return True
+            elif self.record_next_epoch == self.epochid + 1 and batchnr > 0:
+                return True
+        if batchnr == 0:
+            for t in self.alltrainers:
+                t.epochid += 1
+
+ 
+    def prepare(self, epochs=None, lr=None, cycle=None, report=None,
+              optimizer=None, scheduler=False, 
+              weight_decay=None, betas=None, 
+              save_lowest=None, save_highest=None, silent=None, pbar=None,
+              targetloss=None, targettrainloss=None, earlystop=None, 
+              validate=None, annotation=None, test=None, gpu=None):
+        self.terminated = False
+        self.silent = silent or self.silent
+        if gpu is not None:
+            self.gpu = gpu
+        self.lowest_validloss = None
+        self.highest_validmetric = None
+        self.report = report or self._report
+        self.cycle_length = cycle or self.cycle_length
+        assert epochs is not None or type(self) == CoTrainer, 'You must specify the number epochs for this trainer'
+        self.epochs = epochs or self.epochs
+        self._conf_validate = validate or self._conf_validate
+        self._conf_test = test or self._conf_test
+        self._conf_validate_annotation = annotation or self._conf_validate_annotation
+        self._conf_earlystop = earlystop or self._conf_earlystop
+        self._conf_save_lowest = save_lowest or self._conf_save_lowest
+        self._conf_save_highest = save_highest or self._conf_save_highest
+        self.targetloss = targetloss or self.targetloss
+        self.targettrainloss = targettrainloss or self.targettrainloss
+        self._scheduler_start = self.epochid # used by OneCycleScheduler
+        self._scheduler_epochs = self.epochs
+        assert lr is not None or self.lr is not None, 'You must specify a learning rate'
+        self.lr = lr or self.lr
+        self.weight_decay = weight_decay or self.weight_decay
+        self.betas = betas or self.betas
+        if optimizer and self._optimizer_class != optimizer:
+            self.optimizer = optimizer
+        if scheduler is not False:
+            self.scheduler = scheduler
+        self.renew_optimizer()
+        self._reportsnotimproved = 0
+        self._lastvalidation = None
+        #torch.set_grad_enabled(False)
+        self.maxepoch = self.epochid + self.epochs
+        self._epochspaces = int(math.log(self.maxepoch)/math.log(10)) + 1
+        self.pbar = pbar or self.pbar
+        self._session_closepbar = self.pbar is None
+        if self.pbar is True:
+            if test:
+                self.currentpbar = tqdm_trainer(len(self.alltrainers),
+                                                self.epochs, 
+                                                self.report, 
+                                                self.train_dl, 
+                                                self.valid_dl, 
+                                                self.test_dl, 
+                                                silent=self.silent)
+            else:
+                self.currentpbar = tqdm_trainer(len(self.alltrainers),
+                                                self.epochs, 
+                                                self.report, 
+                                                self.train_dl, 
+                                                self.valid_dl, 
+                                                silent=self.silent)
+        else:
+            self.currentpbar = self.pbar
+        self._time()
+        if self.report < 1:
+            self.record_batches = np.linspace(1, len(self.train_dl), int(round(1 / self.report))+1)[:-1]
+            self.record_batches = { int(round(b))-1 for b in self.record_batches }
+        else:
+            self.record_batches = { 0 }
+        self.record_next_epoch = self.epochid + self.report if self.report > 1 else self.epochid + 1
+   
+    def _check_save_lowest(self):
+        if self._conf_save_lowest:
+            loss = self._last_valid_metrics['loss']
+            if self.lowest_validloss is None or loss < self.lowest_validloss:
+                self.lowest_validloss = loss
+                self.commit('lowest')
+                                        
+    def _check_save_highest(self):
+        if self._conf_save_highest:
+            value = self._last_valid_metrics[self.metrics[1]]
+            if self.highest_validmetric is None or value > self.highest_validmetric:
+                self.highest_validmetric = value
+                self.commit('highest')
+                                        
+    def _report_now(self):
         if not self.silent:
             reportmetric = ''
             for m in self.metrics:
                 m = m.__name__
-                value = validmetrics[m]
+                value = self._last_valid_metrics[m]
                 try:
                     reportmetric += f'{m}={value:.5f} '
                 except: pass
-            print(f'{self.epochidstr} {self._time():.2f}s trainloss={self._current_train_loss:.5f} validloss={validloss:.5f} {reportmetric}')
-            
-    def _check_early_termination(self, validloss, targetloss, 
-                                 trainloss, targettrainloss,
-                                 earlystop):
-        if targetloss is not None and validloss <= targetloss:
+            print(f'{self.epochidstr} {self._time():.2f}s trainloss={self._last_train_metrics["loss"]:.5f} validloss={self._last_valid_metrics["loss"]:.5f} {reportmetric}')
+   
+    def _check_early_termination(self):
+        validloss = self._last_valid_metrics['loss']
+        trainloss = self._last_train_metrics['loss']
+        if self.targetloss is not None and validloss <= self.targetloss:
             try:
                 self.currentpbar.finish_fold()
             except: pass
             if not self.silent:
-                print(f'Early terminating because the validation loss {validloss} reached the target {targetloss}.')
-            return True
-        if targettrainloss is not None and trainloss <= targettrainloss:
+                print(f'Early terminating because the validation loss {validloss} reached the target {self.targetloss}.')
+            self.terminated = True
+        if self.targettrainloss is not None and trainloss <= self.targettrainloss:
             try:
                 self.currentpbar.finish_fold()
             except: pass
             if not self.silent:
-                print(f'Early terminating because the train loss {trainloss} reached the target {targettrainloss}.')
-            return True
-        if earlystop:
+                print(f'Early terminating because the train loss {trainloss} reached the target {self.targettrainloss}.')
+            self.terminated = True
+        if self._conf_earlystop:
             if self._lastvalidation is None:
                 self._lastvalidation = validloss
                 self.commit('earlystop')
             else:
                 if validloss < self._lastvalidation:
-                    self._cyclesnotimproved = 0
+                    self._reportsnotimproved = 0
                     self.commit('earlystop')
                 else:
-                    self._cyclesnotimproved += 1
-                    if self._cyclesnotimproved >= earlystop:
+                    self._reportsnotimproved += 1
+                    if self._reportsnotimproved >= self._conf_earlystop:
                         self.purge('earlystop')
                         try:
                             self.currentpbar.finish_fold()
                         except: pass
                         if not self.silent:
-                            if earlystop == 1 or earlystop == True:
+                            if self._conf_earlystop == 1 or self._conf_earlystop == True:
                                 print(f'Early terminating because the validation loss has not improved the last cycle.')
                             else:
                                 print(f'Early terminating because the validation loss has not improved the last {earlystop} cycles.')
-                        return True
-        
+                        self.terminated = True
+        return self.terminated
+
     def lowest(self):
         """
         Checkout the model with the lowest validation loss, that was committed when training with save_lowest=True
         """
         self.checkout('lowest')
+
+    def highest(self):
+        """
+        Checkout the model with the highest validation metric, that was committed when training with save_highest=True
+        """
+        self.checkout('highest')
 
     def debug(self):
         if self._debug:
@@ -1795,12 +2591,13 @@ class Trainer:
     def learning_curve(self, y='loss', series='phase', select=None, xlabel = None, ylabel = None, title=None, label_prefix='', fig=plt, legendargs={}, **kwargs):
         """
         Plot a learning curve with the train and valid loss on the y-axis over the epoch on the x-axis. 
-        The plot is generated by the evaluator that logged training progress. By default the evaluator logs:
+        The plot is generated by the evaluator that recorded training progress. By default the evaluator records:
         - epoch: the epoch number
-        - phase: 'train' or 'valid'
+        - phase: 'train', 'valid' or 'test'
+        - model: the model name is taken from the label of the trainer
         - loss: the weighted average loss
         under the name of each metric function, the resulting value when called with (y, y_pred)
-        and the additional values that are passed to train() through the log parameter. 
+        and the additional values that are passed to train() through the annotation parameter. 
         
         Arguments:
             y: str or function
@@ -1825,15 +2622,16 @@ class Trainer:
         """
         return self.evaluator.line_metric(x='epoch', series=series, select=select, y=y, xlabel = xlabel, ylabel = ylabel, title=title, label_prefix=label_prefix, fig=fig, **kwargs)
         
-    def validation_curve(self, y=None, x='epoch', series='phase', select=None, xlabel = None, ylabel = None, title=None, label_prefix='', fig=plt, **kwargs):
+    def validation_curve(self, y=None, x='epoch', series='phase', select=None, xlabel = None, ylabel = None, title=None, label_prefix=None, fig=plt, **kwargs):
         """
         Plot a metric for the train and valid set, over epoch on the x-axis. The plot is generated by the evaluator
-        that logged training progress. By default the evaluator logs:
+        that recorded training progress. By default the evaluator records:
         - epoch: the epoch number
-        - phase: 'train' or 'valid'
+        - phase: 'train', 'valid' or 'test'
         - loss: the weighted average loss
+        - model: as given by the label of the trainer
         under the name of each metric function, the resulting value when called with (y, y_pred)
-        and the additional values that are passed to train() through the log parameter. 
+        and the additional values that are passed to train() through the annotation parameter. 
         
         Arguments:
             y: str or function
@@ -1842,8 +2640,9 @@ class Trainer:
             x: str ('epoch')
                 the label used for the x-axis.
             series: str ('phase')
-                the label to use as a series. By default, 'phase' is used to plot both the train and valid results.
-            select: see evaluator.select
+                series will be used to group the data with Pandas, and plot a curve for each value.
+                By default, 'phase' is used to plot both the train, valid and/or test results.
+            select: str|dict see evaluator.select (None)
                 using the values 'train' and 'valid' you can select to plot only the train or valid sets.
             xlabel: str
                 the label used on the x-axis
@@ -1858,17 +2657,18 @@ class Trainer:
             **kwargs: dict
                 forwarded to matplotlib's plot or scatter function
         """
+        label_prefix = label_prefix or self.label + ' '
         if y is not None and type(y) != str:
             y = y.__name__
         return self.evaluator.line_metric(x=x, series=series, select=select, y=y, xlabel = xlabel, ylabel = ylabel, title=title, label_prefix=label_prefix, fig=fig, **kwargs)
        
-    def curves(self, x='epoch', series='phase', select=None, xlabel = None, title=None, label_prefix='', **kwargs):
+    def curves(self, x='epoch', series='phase', select=None, xlabel = None, title=None, label_prefix=None, **kwargs):
         m = len(self.metrics) + 1
         fig, ax = plt.subplots(nrows=1, ncols=m, figsize=(6 * m, 4))
         if title is not None:
             fig.title(title)
         for i, y in enumerate(['loss'] + self.metrics):
-            self.validation_curve(y=y, x=x, series=series, select=select, xlabel=xlabel, fig=ax[i], **kwargs)
+            self.validation_curve(y=y, x=x, series=series, select=select, xlabel=xlabel, label_prefix=label_prefix, fig=ax[i], **kwargs)
         
     def freeze(self, last=-1):
         """
@@ -1922,12 +2722,12 @@ class Trainer:
     
     def metrics_optimum(self, *target, direction=None, directions=None, **select):
         """
-        Finds the cycle at which optimal results where obtained over the validation set, on the given optimization
+        Finds the report at which optimal results where obtained over the validation set, on the given optimization
         metric. 
         
         Args:
             *target: str or callable ('loss')
-                names or metric functions that are used to decide what training cycle the model was most optimal
+                names or metric functions that are used to decide what training report the model was most optimal
 
             direction: str or [ str ] (None)
                 for every target: 'minimize' or 'maximize' to find the highest or lowest value on the given target
@@ -1937,10 +2737,12 @@ class Trainer:
                 same as direction, but now a list of 'minimize' or 'maximize' for multipe targets.
             
             select: {} (None)
-                When None, the log={} values from the last call to train() are used. Otherwise, select
-                is a dictionary with values that distinguish the results from the current trial 
-                to the previous trails, which is needed to find the single best epoch of the current trail
-                to return the metrics for that epoch.
+                When None, the annotations from the last call to record_metric are used (which is often
+                the last annotation generated from train()). 
+                
+                Otherwise, select is a dictionary with values that distinguish the results from the 
+                current trial to the previous trails, which is needed to find the single best epoch 
+                of the current trail to return the metrics for that epoch.
                 
         Returns:
             { targetname:value }
@@ -1963,14 +2765,18 @@ class Trainer:
                 direction = 'minimize' if target[0] == 'loss' else 'maximize'
         return self.evaluator.metrics_optimum(*target, direction=direction, directions=directions, **select)
 
+    def metrics_optimum_multi(self, *target, direction=None, directions=None, **select):
+        return [ t.metrics_optimum( *target, direction=direction, directions=directions, **select)
+                 for t in self.alltrainers ]
+    
     def optimum(self, *target, direction=None, directions=None, **select):
         """
-        Finds the cycle at which optimal results where obtained over the validation set, on the given optimization
+        Finds the report at which optimal results where obtained over the validation set, on the given optimization
         metric. 
         
         Args:
             *target: str or callable ('loss')
-                names or metric functions that are used to decide what training cycle the model was most optimal
+                names or metric functions that are used to decide what training report the model was most optimal
 
             direction: str or [ str ] (None)
                 for every target: 'minimize' or 'maximize' to find the highest or lowest value on the given target
@@ -1980,10 +2786,12 @@ class Trainer:
                 same as direction, but now a list of 'minimize' or 'maximize' for multipe targets.
             
             select: {} (None)
-                When None, the log={} values from the last call to train() are used. Otherwise, select
-                is a dictionary with values that distinguish the results from the current trial 
-                to the previous trails, which is needed to find the single best epoch of the current trail
-                to return the metrics for that epoch.
+                When None, the annotations from the last call to record_metric are used (which is often
+                the last annotation generated from train()). 
+                
+                Otherwise, select is a dictionary with values that distinguish the results from the 
+                current trial to the previous trails, which is needed to find the single best epoch 
+                of the current trail to return the metrics for that epoch.
                 
         Returns:
             [ target ]
@@ -2005,7 +2813,11 @@ class Trainer:
             else:
                 direction = 'minimize' if target[0] == 'loss' else 'maximize'
         return self.evaluator.optimum(*target, direction=direction, directions=directions, **select)
-        
+    
+    def optimum_multi(self, *target, direction=None, directions=None, **select):
+        return [ t.optimum(*target, direction=direction, directions=directions, **select) 
+                 for t in self.alltrainers ]
+    
     def plot_hyperparameters(self, figsize=None):
         self.tuner.plot_hyperparameters(figsize)
         
@@ -2013,10 +2825,10 @@ class Trainer:
         """
         Run a learning rate finder on the dataset (as propesed by Leslie Smith and implemented in FastAI). 
         This saves the model, then starting with a very low learning rate
-        iteratively trains the model on a single mini-batch and logs the loss on the validation set. Gradually, the
+        iteratively trains the model on a single mini-batch and records the loss on the validation set. Gradually, the
         learning rate is raised. The idea is that the graph contains information on a stable setting of the learning
         rate. This does not always work, and often after some training, if learning is not stable, the learning rate
-        still needs to be adjusted. 
+        still needs to bstee adjusted. 
         
         The result is a plot of the validation loss over the change in learning rate.
         
@@ -2036,7 +2848,7 @@ class Trainer:
             interactive: bool (False)
                 switches the backend to matplotlib notebook to show the plot during training and switches
                 to matplotlib inline when it is done. It cannot (yet) detect the previous backend, so this
-                will only work when inline is the defaut mode.
+                will only work when inline is the default mode.
         """
         if interactive:
             run_magic('matplotlib', 'notebook')
@@ -2044,3 +2856,356 @@ class Trainer:
             t.run()
         if interactive:
             run_magic('matplotlib', 'inline')
+    
+class BatchManager:
+    """
+    This is a helper class for training multiple models on multiple GPU's, by broadcasting the data
+    towards the GPU cards.
+    """
+    
+    def __init__(self, lead, expected_memory_needed=1000, expected_load=0.05):
+        self.lead = lead
+        self.all = lead.alltrainers
+        self.expected_memory_needed = expected_memory_needed
+        self.expected_load = expected_load
+        self.reset_gpus()
+        self.assign_devices()
+
+    @property
+    def trainers_auto_gpu(self):
+        r = [ c for c in self.all if c._gpu == True ]
+        r = sorted(r, key=lambda t: -t.model_size)
+        return r
+
+    @property
+    def trainers_pre_assigned_gpu(self):
+        r = [ c for c in self.all if type(c._gpu) == int ]
+        return r
+
+    def get_gpu_info(self):
+        try:
+            import GPUtil
+        except:
+            assert False, 'You must install GPUtil to use gpu=True'
+        return GPUtil.getGPUs()
+
+    def update_gpus(self):
+        try:
+            del self._gpus
+        except: pass
+        return self.gpus
+
+    @property
+    def gpus(self):
+        try:
+            self._gpus
+        except:
+            self._gpus = self.get_gpu_info()
+        return self._gpus
+        
+    @property
+    def sorted_gpus(self):
+        r = sorted(self.gpus, key=lambda x: self.expectedLoad[x.id])
+        r = list(filter(lambda x: self.expectedMem[x.id] > 1000 + self.expected_memory_needed, r))
+        return r
+    
+    def show_gpus(self_):
+        return pd.DataFrame([(g.id, g.load, g.memoryFree) for g in self.gpus], 
+                            columns=['id', 'load', 'memFree'])
+        
+    def reset_gpus(self):
+        self.expectedLoad = {}
+        self.originalMem = {}
+        self.originalLoad = {}
+        self.expectedMem = {}
+        self.memoryAssigned = {}
+        self.trainersAssigned = {}
+        for gpu in self.gpus:
+            self.originalMem[gpu.id] = gpu.memoryFree
+            self.originalLoad[gpu.id] = gpu.load
+            self.expectedMem[gpu.id] = gpu.memoryFree
+            self.expectedLoad[gpu.id] = gpu.load
+            self.memoryAssigned[gpu.id] = 0
+            self.trainersAssigned[gpu.id] = 0
+
+    def assign_device(self, trainer, gpu):
+        trainer._device = torch.device(f'cuda:{gpu}')
+        self.trainersAssigned[gpu] += 1
+        self.expectedMem[gpu] -= self.required_mem(trainer)
+        self.expectedLoad[gpu] += self.expected_load
+
+    def required_mem(self, trainer):
+        return trainer.model_size * 3 / 1000000
+        
+    def assign_devices(self):
+        warned = False
+        trainers = self.trainers_auto_gpu
+        c = Counter()
+        i = 0
+        for t in self.trainers_pre_assigned_gpu:
+            self.assign_device(t, t.gpu)
+        gpus = self.sorted_gpus
+        try:
+            for i, t in enumerate(trainers):
+                gpu = gpus[i % len(gpus)]
+                if not self.expectedMem[gpu.id] > self.required_mem(t):
+                    if warn == False:
+                        warn = true
+                        print('''
+    We may run out of GPU resources, if that happens you can try to:
+    - analyze the expected optimal amount of trainers by running with just 
+    one cotrainer for a single cycle
+    - reduce the number of cotrainers, batch_size and/or the size of your models
+    - free up memory by closing notebooks
+    ''')
+                self.assign_device(t, gpu.id)
+        except:
+            raise MemoryError
+            
+    @property
+    def assigned_gpus(self):
+        return { t.device.index for t in self.all if t.device.type == 'cuda' or  t.device.type == 'xla' }
+
+    @property
+    def assigned_devices(self):
+        try:
+            return self._assigned_devices
+        except:
+            self._assigned_devices = { t.device for t in self.all if t.device.type == 'cuda' or t.device.type == 'xla' }
+            return self._assigned_devices
+
+    def prepare_batch(self, batch):
+        *self.X, self.y = batch
+        self._batch_gpu = {}
+
+    def get_batch_gpu(self, trainer):
+        gpu = trainer.device.index
+        try:
+            return self._batch_gpu[gpu]
+        except:
+            self._batch_gpu = { id:[] for id in self.assigned_gpus }
+            #print(X, y)
+            for i in range(len(self.X)):
+                distributed_tensors = broadcast(self.X[i], devices=self.assigned_devices)
+                #print(distributed_tensors)
+                for tens in distributed_tensors:
+                    id = tens.device.index
+                    self._batch_gpu[id].append(tens)
+            distributed_tensors = broadcast(self.y, devices=self.assigned_devices)
+            for tens in distributed_tensors:
+                id = tens.device.index
+                self._batch_gpu[id].append(tens)
+            #print(self._batch_gpu)
+            return self._batch_gpu[gpu]
+        
+    def __len__(self):
+        return len(self.y)
+        
+    def analyze_usage(self):
+        self.update_gpus()
+        trainers_assigned = sum([ g.trainersAssigned for g in self.gpus ])
+        totalMemNeeded = sum([ g.memoryFree - g.originalMem for g in self.gpus if g.trainers_assigned > 0 ])
+        avgMemNeeded = totalMemNeeded / trainers_assigned
+        nonMaxLoad = count([ g for g in self.gpus if g.load < 0.9 ])
+        avgLoadNeeded = sum([ g.load - g.originalLoad for g in self.gpus ]) / nonMaxLoad
+        self.expected_memory_needed = avgMemNeeded 
+        self.expected_load = avgLoadNeeded
+
+    def report(self):
+        self.analyze_usage()
+        m = 0
+        totalMemFree = 0
+        totalLoad = 0
+        for g in self.gpus:
+            acceptable_load = round(1 - g.originalLoad) / self.expected_load
+            acceptable_mem = (g.originalMem) // self.avgMemNeeded
+            m += min(accpetable_load, acceptable_mem)
+            totalMemFree += g.originalMem
+            totalLoad += g.originalLoad
+        devices = count(self.gpus)
+
+        print(f"""
+Expected optimal number of concurrent trainers that can be used. 
+Important considerations:
+- the expected optimum is computed for a single user, when you expect that during
+  your training sessions other users are also likely to start training, please use
+  less resources. The server will then be faster for everyone.
+- it is not possible to estimate the optimum use for tasks that already used the GPU
+  since claimed memory will not be released until a task is terminated. Therefore, to
+  get a good prediction for the optimal setting you have to restart your entire 
+  notebook and run the training analyzer before any other actions on the GPU card.
+- the analysis is affected by other users, if conditions change, the suggested settings
+  are no longer optimal.
+
+At the start of the analysis there was a total load of {totalLoad} available over 
+{devices} devices with a total amount of {totalMemFree} free memory. On average a session
+used {self.avgLoadNeeded} x 100% load from a GPU and {self.avgMemNeeded} memory.
+
+The recommendation is to leave gpu=True and use no more than {m} concurrent trainers 
+in total.
+""")
+            
+class CoTrainer(Trainer):
+    """
+    A Trainer that trains together with another trainer for efficient training.
+    
+    Using multiple GPU cores for training a single model often does not scale well
+    with the increase of resources. The efficiency of training multiple models on 
+    the same device is often limited by disk I/O. The idea of co-trainers, is that
+    multiple models that need te same dataset can be trained more efficiently in a 
+    single session by using a single data pipeline. The pipeline is provided by a
+    "lead" trainer, and when training this lead trainer it will pass data onto 
+    "co" trainers to train on the same data feed.
+    
+    The first argument here is the lead trainer, from which the data source is shared.
+    For the remainder, every training can be configured independently, with a few small
+    exceptions. On co-trainers, quiet mode is always on and when gpu=true devices will be
+    assigned by the lead trainer to spread the workload over the available resources.
+    
+    Arguments:
+        model: nn.Module
+            a PyTorch Module that will be trained
+            
+        loss: callable
+            a PyTorch or custom loss function
+            
+        metrics: callable or list of callable
+            One or more functions that can be called with (y, y_pred)
+            to compute an evaluation metric. This will automatically be
+            done during training, for both the train and valid sets.
+            Typically, the callable is a function from SKLearn.metrics
+            like mean_squared_error or recall_score.
+            
+        optimizer: PyTorch Optimizer or str (AdamW)
+            The P_yTorch or custom optimizer CLASS (not an instance!) that is 
+            used during training.
+            
+            You can either provide:
+            - an optimizer CLASS from the torch.optim module,
+            - a custom optimizer CLASS that obeys the same API, 
+            - a partial of an optimizer CLASS with optimization arguments set
+            - 'AdamW', 'Adam', 'RMSprop', 'Adadelta', 'Adagrad', 'Adamax', 
+              'LBFGS', 'SGD', or 'SparseAdam'
+                        
+        scheduler: None, OneCycleLR, ConstantLR
+            used to adapt the learning rate: 
+            - None will use a constant learning rate
+            - OneCycleLR will will use a cyclic annealing learning rate
+              between an upper and lower bound.
+            - ConstantLR will use a linear decaying learning rate between
+              an upper bound and lower bound. You can optionally use
+              'cycle' when calling 'train' to restart ConstantLR 
+              every 'cycle' epochs.
+              
+        weight_decay: float
+            When set, the trainer will attempt to instantiate an optimizer
+            with weight_decay set. When the optimizer does not support weight
+            decay, it will fail.
+            
+        betas: float
+            When set, the trainer will attempt to instantiate an optimizer
+            with betas set. When the optimizer does not support betas it will fail.
+            
+        random_state: int
+            used to set a random state for reproducible results
+            
+        gpu: bool, int or torch.device (True)
+            By default ths is set to True, because this simply makes most sense for running 
+            multiple trainers simultaneously.
+            
+        post_forward: func (None)
+            For some projects, the loss function requires a different output than
+            the metrics that are being used. 
+
+            Example 1: For nn.BCELoss() the target value
+            must be a likelihood, while accuracy_score requires a class label. 
+            The model returns a likelihood with an nn.Sigmoid() on the ouput layer, 
+            but the metrics can only be computed if the likelihood is converted into 
+            a predicted label (e.g. torch.round() ). 
+
+            Example 2: nn.CrossEntropyLoss() requires a distribution over the possible labels
+            while multci-class evaluation matrics require the predicted class. This is commonly
+            computed with torch.argmax(y, dim=1).
+
+            To allow for this behavior, the trainer can use a post_forward fuction inbetween
+            loss and metrics. It will attempt to use a post_forward in the following order: 
+            - a function passed here
+            - a post_forward method that is added to the model
+            - infer a post_forward based on the loss function. 
+
+            For inferring a post_forward based on
+            the loss function, there is a dictionary in train.POST_FORWARD that covers the 
+            most commonly used loss functions.
+
+            If no post_forward is found, and the loss function is unknown, then None is used
+            and a warning is printed. Pass post_forward=False to suppress this warning.
+            
+        silent: bool (True)
+            Be default, CoTrainers are silenced
+            
+        debug: bool (False)
+            stores X, y and y_pred in properties so that they can be inspected
+            when an error is thrown.
+    """
+    def __init__(self,
+                 lead,
+                 model, 
+                 loss, 
+                 metrics = None, 
+                 optimizer='AdamW', 
+                 scheduler=None, 
+                 weight_decay=None, 
+                 betas=None, 
+                 gpu=True,
+                 random_state=None, 
+                 debug=False,
+                 silent=True,
+                 post_forward=None,
+                 lr=None,
+                 cycle=None,
+                 report=None,
+                 save_lowest=False, 
+                 save_highest=False, 
+                 pbar=None,
+                 label=None,
+                 annotation=None
+                ):
+  
+        assert lr is not None, 'You have to supply a complete training configuration including a learning rate for CoTrainers'
+            
+        self.cotrainer_number = len(lead.cotrainers)+1
+        super().__init__(model, loss, train_dl=lead.train_dl, valid_dl=lead.valid_dl, test_dl=lead.test_dl,
+                         metrics=metrics, optimizer=optimizer, 
+                        scheduler=scheduler, weight_decay=weight_decay, betas=betas,
+                        gpu=gpu, random_state=random_state,
+                        debug=debug, silent=silent, post_forward=post_forward, 
+                        lr=lr, cycle=cycle, report=report, save_lowest=save_lowest, save_highest=save_highest,
+                        annotation=annotation, halt_notebook=False)
+        self.evaluator = lead.evaluator.share(self, lead.evaluator, 
+                                              label=self.label)
+        self.lead = lead
+        lead.register_cotrainer(self)
+        
+    @property
+    def _conf_validate_annotation(self):
+        return self.__conf_validate_annotation or self.lead._conf_validate_annotation
+        
+    @_conf_validate_annotation.setter
+    def _conf_validate_annotation(self, value):
+        self.__conf_validate_annotation = value
+        try:
+            del self.__validate_annotation
+        except: pass
+    
+    @property
+    def label(self):
+        try:
+            if self._label is not None:
+                return self._label
+        except: pass
+        return f"{self.model.__class__.__name__}_co{self.cotrainer_number}"
+        
+    @label.setter
+    def label(self, value):
+        self._label = value
+            

@@ -53,7 +53,7 @@ class tuner:
             self.train_iterator = iter(self.trainer.train_Xy)
             return next(self.train_iterator)
 
-    def run( self, cache_valid=True ):
+    def run( self, cache_valid=True, xscale='log', xlabel=None, **kwargs ):
         graphx = []
         sloss = []
         validation_set = []
@@ -70,15 +70,18 @@ class tuner:
                     break
         else:
             validation_set = self.trainer.valid_Xy
+        xlabel = xlabel or self.xlabel
         #with plt_notebook():
-        with Plot(xscale='log', xlabel=self.xlabel) as p:
+        with Plot(xscale=xscale, xlabel=xlabel, **kwargs) as p:
             with self.trainer.train_mode:
-                for i, lr in enumerate(tqdm(self.lrvalues, leave=False)):
+                tq = tqdm(self.lrvalues, leave=False)
+                for i, lr in enumerate(tq):
                     graphx.append(lr)
                     self.lrupdate(lr)
                     *X, y = self.next_train()
-                    loss, pred_y = self.trainer.train_batch(*X, y=y)
-                    loss = self.trainer.loss_dl(validation_set)
+                    loss, pred_y = self.trainer._train_batch_no_scheduler(*X, y=y)
+                    with self.trainer.eval_mode:
+                        loss = self.trainer.loss_dl(validation_set).cpu()
                     try:
                         loss = self.smooth * loss + (1 - self.smooth) * sloss[-1]
                     except: pass
@@ -91,6 +94,7 @@ class tuner:
                         #print("Stopping early, the loss has diverged")
                         break
                     p.replot( graphx, sloss )
+                tq.close()
 
     def run_multi( self, param2_values, param2_update ):
         param2_values = list(param2_values)

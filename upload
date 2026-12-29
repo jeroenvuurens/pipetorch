@@ -1,0 +1,11 @@
+rm -r dist 2>/dev/null 
+
+if [ $# -eq 1 ]; then
+   if [ "$1" == "-n" ]; then
+    py patchversion.py
+  fi
+fi
+
+py setup.py bdist_wheel
+py setup.py sdist
+twine upload --repository testpypi --verbose dist/*

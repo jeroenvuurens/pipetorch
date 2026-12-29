@@ -1,12 +1,10 @@
-#from torchtext.data.utils import get_tokenizer
 from collections import Counter
-#from torchtext.vocab import Vocab, build_vocab_from_iterator, FastText, GloVe
 from torch.utils.data import DataLoader, IterableDataset
 from torch.nn.utils.rnn import pad_sequence
 from torch.utils.data.dataset import random_split
 from .databunch import Databunch
 from .kagglereader import Kaggle
-from .helper import path_shared, path_user, read_torchtext
+from pipetorch.helper import path_shared, path_user
 import numpy as np
 import torch
 import copy
@@ -106,7 +104,7 @@ class TextCollection:
         The downloaded dataset is automatically stored so that the next time
         it is read from file rather than downloaded. 
         The dataset is stored by default in a folder
-        with the dataset name in `~/.pipetorchuser`. 
+        with the dataset name in `~/notebooks/datasets`. 
 
         If the dataset is not cached, this functions requires a valid .kaggle/kaggle.json file, that you can 
         create manually or with the function `create_kaggle_authentication()`.
@@ -128,7 +126,7 @@ class TextCollection:
             valid: str (None)
                 the filename that is used as the valid set, e.g. 'valid.csv'
             shared: bool (False)
-                save the dataset in ~/.pipetorch instead of ~/.pipetorchuser, allowing to share downloaded
+                save the dataset in ~/notebooks/datasetsshared instead of ~/notebooks/datasets, allowing to share downloaded
                 files between users.
             force: bool (False)
                 when True, the dataset is always downloaded
@@ -146,27 +144,6 @@ class TextCollection:
             valid = k.file(valid)
         return cls.from_csv(train, test_filename=test, valid_filename=valid, **kwargs)
 
-    @classmethod
-    def from_torchtext(cls, func, min_freq=1, collate='pad', **kwargs): 
-        """
-        Reads a TextCollection from a torchtext data function.
-        
-        Arguments:
-            func: callable
-                from torchtext.datasets, a a function that behaves similarly and returns
-                a train and test iterator for the dataset. By default the datasets are
-                cached in the .pipetorchuser folder or used from the .pipetorch folder
-                if present.
-            **kwargs: see the TextCollection constructor for additional arguments
-                      such as language, min_freq, vocab, labels, special, collate 
-        Returns: TextCollection
-        """
-        try:
-            train_iter, test_iter = read_torchtext( func )
-        except:
-            raise ValueError(f'cannot convert given function {func} to an iterator. Is it a torchtext data function?')
-        return cls.from_iter(train_iter=train_iter, test_iter=test_iter, min_freq=min_freq, collate=collate, **kwargs)
-            
     @property
     def _collate(self):
         return self.__collate
