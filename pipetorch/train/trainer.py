@@ -16,10 +16,10 @@ from pipetorch.evaluate.evaluate import Evaluator
 from torcheval.metrics import *
 from sklearn.metrics import *
 from pipetorch.helper import run_magic, halt_notebook
+from pipetorch.devices import free_gpus, max_gpus
 from torch.optim.lr_scheduler import OneCycleLR, ConstantLR
 from pipetorch.train.tuner import *
 from pipetorch.train.helper import tqdm_trainer, partial_replace_args, optimizer_to
-from torch.nn.parallel.comm import broadcast
 from functools import partial
 import pandas as pd
 import os
@@ -694,16 +694,10 @@ class Trainer:
             return self._device
         
     def _get_first_gpu(self):
-        if not torch.cuda.is_available():
-            return None
-        try:
-            import GPUtil
-        except:
-            assert False, 'You must install GPUtil to use gpu=True'
-        d = GPUtil.getAvailable(order = 'memory', limit = 1, maxLoad = 0.7, maxMemory = 0.8, includeNan=False, excludeID=[], excludeUUID=[])
-        if len(d) > 0:
-            return torch.device(f'cuda:{d[0]}')
-    
+        free = free_gpus()
+        if free:
+            return torch.device(f'cuda:{free[0]}')
+
     @device.setter
     def device(self, value):
         self._device = value
@@ -2832,198 +2826,41 @@ class Trainer:
     
 class BatchManager:
     """
-    This is a helper class for training multiple models on multiple GPU's, by broadcasting the data
-    towards the GPU cards.
+    Assigns the trainers that train together to devices, and copies every batch
+    once to each device that is used. See pipetorch.devices for how many cards
+    a session may use.
     """
-    
-    def __init__(self, lead, expected_memory_needed=1000, expected_load=0.05):
+    def __init__(self, lead):
         self.lead = lead
         self.all = lead.alltrainers
-        self.expected_memory_needed = expected_memory_needed
-        self.expected_load = expected_load
-        # without a GPU there is nothing to assign, every trainer uses the same batch on the CPU
-        self.use_gpu = any(t.device.type != 'cpu' for t in self.all)
-        if not self.use_gpu:
-            return
-        self.reset_gpus()
         self.assign_devices()
 
-    @property
-    def trainers_auto_gpu(self):
-        r = [ c for c in self.all if c._gpu == True ]
-        r = sorted(r, key=lambda t: -t.model_size)
-        return r
-
-    @property
-    def trainers_pre_assigned_gpu(self):
-        r = [ c for c in self.all if type(c._gpu) == int ]
-        return r
-
-    def get_gpu_info(self):
-        try:
-            import GPUtil
-        except:
-            assert False, 'You must install GPUtil to use gpu=True'
-        return GPUtil.getGPUs()
-
-    def update_gpus(self):
-        try:
-            del self._gpus
-        except: pass
-        return self.gpus
-
-    @property
-    def gpus(self):
-        try:
-            self._gpus
-        except:
-            self._gpus = self.get_gpu_info()
-        return self._gpus
-        
-    @property
-    def sorted_gpus(self):
-        r = sorted(self.gpus, key=lambda x: self.expectedLoad[x.id])
-        r = list(filter(lambda x: self.expectedMem[x.id] > 1000 + self.expected_memory_needed, r))
-        return r
-    
-    def show_gpus(self_):
-        return pd.DataFrame([(g.id, g.load, g.memoryFree) for g in self.gpus], 
-                            columns=['id', 'load', 'memFree'])
-        
-    def reset_gpus(self):
-        self.expectedLoad = {}
-        self.originalMem = {}
-        self.originalLoad = {}
-        self.expectedMem = {}
-        self.memoryAssigned = {}
-        self.trainersAssigned = {}
-        for gpu in self.gpus:
-            self.originalMem[gpu.id] = gpu.memoryFree
-            self.originalLoad[gpu.id] = gpu.load
-            self.expectedMem[gpu.id] = gpu.memoryFree
-            self.expectedLoad[gpu.id] = gpu.load
-            self.memoryAssigned[gpu.id] = 0
-            self.trainersAssigned[gpu.id] = 0
-
-    def assign_device(self, trainer, gpu):
-        trainer._device = torch.device(f'cuda:{gpu}')
-        self.trainersAssigned[gpu] += 1
-        self.expectedMem[gpu] -= self.required_mem(trainer)
-        self.expectedLoad[gpu] += self.expected_load
-
-    def required_mem(self, trainer):
-        return trainer.model_size * 3 / 1000000
-        
     def assign_devices(self):
-        warned = False
-        trainers = self.trainers_auto_gpu
-        c = Counter()
-        i = 0
-        for t in self.trainers_pre_assigned_gpu:
-            self.assign_device(t, t.gpu)
-        gpus = self.sorted_gpus
-        try:
-            for i, t in enumerate(trainers):
-                gpu = gpus[i % len(gpus)]
-                if not self.expectedMem[gpu.id] > self.required_mem(t):
-                    if warn == False:
-                        warn = true
-                        print('''
-    We may run out of GPU resources, if that happens you can try to:
-    - analyze the expected optimal amount of trainers by running with just 
-    one cotrainer for a single cycle
-    - reduce the number of cotrainers, batch_size and/or the size of your models
-    - free up memory by closing notebooks
-    ''')
-                self.assign_device(t, gpu.id)
-        except:
-            raise MemoryError
-            
-    @property
-    def assigned_gpus(self):
-        return { t.device.index for t in self.all if t.device.type == 'cuda' or  t.device.type == 'xla' }
-
-    @property
-    def assigned_devices(self):
-        try:
-            return self._assigned_devices
-        except:
-            self._assigned_devices = { t.device for t in self.all if t.device.type == 'cuda' or t.device.type == 'xla' }
-            return self._assigned_devices
+        # trainers with a specific card number (or gpu=False) keep their own device
+        auto = [ t for t in self.all if t._gpu is True ]
+        if not auto:
+            return
+        first = self.lead.device
+        if first.type != 'cuda':
+            devices = [first]
+        else:
+            others = [ i for i in free_gpus() if i != first.index ]
+            devices = [first] + [ torch.device(f'cuda:{i}') for i in others[:max_gpus() - 1] ]
+        # spread the largest models first
+        for i, t in enumerate(sorted(auto, key=lambda t: -t.model_size)):
+            device = devices[i % len(devices)]
+            t.device = device
 
     def prepare_batch(self, batch):
-        *self.X, self.y = batch
-        self._batch_gpu = {}
+        self.batch = list(batch.values() if type(batch) == dict else batch)
+        self._batch_per_device = {}
 
     def get_batch_gpu(self, trainer):
-        if not self.use_gpu:
-            return [*self.X, self.y]
-        gpu = trainer.device.index
-        try:
-            return self._batch_gpu[gpu]
-        except:
-            self._batch_gpu = { id:[] for id in self.assigned_gpus }
-            #print(X, y)
-            for i in range(len(self.X)):
-                distributed_tensors = broadcast(self.X[i], devices=self.assigned_devices)
-                #print(distributed_tensors)
-                for tens in distributed_tensors:
-                    id = tens.device.index
-                    self._batch_gpu[id].append(tens)
-            distributed_tensors = broadcast(self.y, devices=self.assigned_devices)
-            for tens in distributed_tensors:
-                id = tens.device.index
-                self._batch_gpu[id].append(tens)
-            #print(self._batch_gpu)
-            return self._batch_gpu[gpu]
-        
-    def __len__(self):
-        return len(self.y)
-        
-    def analyze_usage(self):
-        self.update_gpus()
-        trainers_assigned = sum([ g.trainersAssigned for g in self.gpus ])
-        totalMemNeeded = sum([ g.memoryFree - g.originalMem for g in self.gpus if g.trainers_assigned > 0 ])
-        avgMemNeeded = totalMemNeeded / trainers_assigned
-        nonMaxLoad = count([ g for g in self.gpus if g.load < 0.9 ])
-        avgLoadNeeded = sum([ g.load - g.originalLoad for g in self.gpus ]) / nonMaxLoad
-        self.expected_memory_needed = avgMemNeeded 
-        self.expected_load = avgLoadNeeded
+        device = trainer.device
+        if device not in self._batch_per_device:
+            self._batch_per_device[device] = [ t.to(device, non_blocking=True) for t in self.batch ]
+        return self._batch_per_device[device]
 
-    def report(self):
-        self.analyze_usage()
-        m = 0
-        totalMemFree = 0
-        totalLoad = 0
-        for g in self.gpus:
-            acceptable_load = round(1 - g.originalLoad) / self.expected_load
-            acceptable_mem = (g.originalMem) // self.avgMemNeeded
-            m += min(accpetable_load, acceptable_mem)
-            totalMemFree += g.originalMem
-            totalLoad += g.originalLoad
-        devices = count(self.gpus)
-
-        print(f"""
-Expected optimal number of concurrent trainers that can be used. 
-Important considerations:
-- the expected optimum is computed for a single user, when you expect that during
-  your training sessions other users are also likely to start training, please use
-  less resources. The server will then be faster for everyone.
-- it is not possible to estimate the optimum use for tasks that already used the GPU
-  since claimed memory will not be released until a task is terminated. Therefore, to
-  get a good prediction for the optimal setting you have to restart your entire 
-  notebook and run the training analyzer before any other actions on the GPU card.
-- the analysis is affected by other users, if conditions change, the suggested settings
-  are no longer optimal.
-
-At the start of the analysis there was a total load of {totalLoad} available over 
-{devices} devices with a total amount of {totalMemFree} free memory. On average a session
-used {self.avgLoadNeeded} x 100% load from a GPU and {self.avgMemNeeded} memory.
-
-The recommendation is to leave gpu=True and use no more than {m} concurrent trainers 
-in total.
-""")
-            
 class CoTrainer(Trainer):
     """
     A Trainer that trains together with another trainer for efficient training.
