@@ -2693,36 +2693,6 @@ class Trainer:
             for p in c.parameters():
                 p.requires_grad=True
 
-    def study(self, *target, storage=None, sampler=None, pruner=None, 
-              study_name=None, direction=None, load_if_exists=False, 
-              directions=None, grid=None):
-        """
-        Creates an (extended) Optuna Study to study how hyperparameters affect the given target function 
-        when training a model. This call will just instantiate and return the study object. Typical use is to
-        first define a `trial` function, that will sample values to use as hyperparameters, instantiate and train a model,
-        and return the optimal validation scores using `trainer.optimum`. Then call `study.optimize(trail, n_trials=)`
-        to run the trial n_trial times. You can use `tuner.plot_hyperparameters()` to visualize the results, or any
-        optuna method.
-        
-        If you want to create a study without optimizing for loss first, `Study.create_study` allows you to
-        set the targets and directions.
-        
-        Arguments:
-            grid: dict (None)
-                dictionary with the values to use in a grid search
-        
-            for the arguments, see create_study in the Optuna library
-            
-        Returns:
-            Study (which is a subclass of Optuna.study.Study)
-        """
-        from ..evaluate.study import Study
-        return Study.create_study(*target, storage=storage, 
-                                  sampler=sampler, pruner=pruner, 
-                                  study_name=study_name, direction=direction, 
-                                  load_if_exists=load_if_exists, directions=directions, 
-                                  grid=grid)
-    
     def metrics_optimum(self, *target, direction=None, directions=None, **select):
         """
         Finds the report at which optimal results where obtained over the validation set, on the given optimization

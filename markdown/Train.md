@@ -488,229 +488,35 @@ t.lr_find([1e-6, 1e-1], 40)
 
 # Hyperparameter tuning
 
-Hyperparameters are usually not learned directly from training, but by trying out different settings, fully training a model each time and comparing the results. PipeTorch embeds the Optuna library to assist in tuning. You will need to provide a function that performs a 'trail' in which a model is optimally trained and the results are returned. Within this trial function, you will use the Optuna.Trial object that is passed to sample your hyperparameters from a random distribution. 
+PipeTorch has no tuner of its own: use [Optuna](https://optuna.org) directly (`pip install optuna`). The Trainer provides what you need inside the objective function: `metrics_optimum()` returns the best value of a metric over the trained epochs.
 
+The example assumes that `db` is a Databunch for a regression problem with 6 features.
 
 ```python
-from pipetorch.data import read_from_kaggle
-from pipetorch.model import MultiLayerPerceptron
-from pipetorch.train import *
-from sklearn.metrics import r2_score
+import optuna
 from torch import nn
+from sklearn.metrics import r2_score
+from pipetorch.train import Trainer
+from pipetorch.evaluate import plot_hyperparameters
 ```
 
-    using gpu 3
-
-
-
 ```python
-df = read_from_kaggle('uciml/autompg-dataset')
-df = df.drop(columns=['car name', 'horsepower']).columny('mpg').split(0.2).scale()
-db = df.to_databunch(batch_size=32)
-```
-
-
-```python
-model = MultiLayerPerceptron(6, 100, 1)   # 6 features, 1 target, hidden layer 100
-```
-
-
-```python
-t = Trainer(None, nn.MSELoss(), db, metrics=r2_score)
-```
-
-
-```python
-def trial(trial):
+def objective(trial):
     hidden = trial.suggest_int('hidden', 1, 100)
     lr = trial.suggest_float('lr', 1e-5, 1e-1, log=True)
-    t.model = MultiLayerPerceptron(6, hidden, 1)
+    model = nn.Sequential(nn.Linear(6, hidden), nn.ReLU(), nn.Linear(hidden, 1))
+    t = Trainer(model, nn.MSELoss(), db=db, metrics=r2_score)
     t.train(200, lr=lr, weight_decay=0.01, earlystop=10, silent=True)
-    return t.optimum()
+    return t.metrics_optimum('r2_score')['r2_score']
 ```
 
-
 ```python
-study = t.optimize(trial, n_trials=20)
+study = optuna.create_study(direction='maximize')
+study.optimize(objective, n_trials=20)
 ```
 
-    [32m[I 2022-05-20 13:50:44,555][0m A new study created in memory with name: no-name-9a4265c5-236d-487c-921d-d7d139395404[0m
-    [32m[I 2022-05-20 13:50:48,533][0m Trial 0 finished with values: [0.1612110435962677, 0.8275476491249673] and parameters: {'hidden': 53, 'lr': 5.410505336551586e-05}. [0m
-    [32m[I 2022-05-20 13:50:52,492][0m Trial 1 finished with values: [0.10742572695016861, 0.8850834549841478] and parameters: {'hidden': 64, 'lr': 0.03457458938723495}. [0m
-    [32m[I 2022-05-20 13:50:56,460][0m Trial 2 finished with values: [0.20831303298473358, 0.7771612541187393] and parameters: {'hidden': 84, 'lr': 4.0113085377124966e-05}. [0m
-    [32m[I 2022-05-20 13:51:00,408][0m Trial 3 finished with values: [0.18193528056144714, 0.8053783098243776] and parameters: {'hidden': 61, 'lr': 3.35164097433887e-05}. [0m
-    [32m[I 2022-05-20 13:51:04,376][0m Trial 4 finished with values: [0.0984058827161789, 0.8947322567465477] and parameters: {'hidden': 96, 'lr': 0.031859090559517654}. [0m
-    [32m[I 2022-05-20 13:51:08,307][0m Trial 5 finished with values: [0.0961398035287857, 0.8971563529248353] and parameters: {'hidden': 72, 'lr': 0.0027238058133934357}. [0m
-    [32m[I 2022-05-20 13:51:12,219][0m Trial 6 finished with values: [0.3358716368675232, 0.6407079441723887] and parameters: {'hidden': 24, 'lr': 4.239600234059804e-05}. [0m
-    [32m[I 2022-05-20 13:51:16,168][0m Trial 7 finished with values: [0.21353915333747864, 0.7715707155296985] and parameters: {'hidden': 94, 'lr': 2.006911989706534e-05}. [0m
-    [32m[I 2022-05-20 13:51:20,131][0m Trial 8 finished with values: [0.09988368302583694, 0.8931514038034006] and parameters: {'hidden': 95, 'lr': 0.003496745980523374}. [0m
-    [32m[I 2022-05-20 13:51:24,038][0m Trial 9 finished with values: [0.10251814126968384, 0.8903332458470447] and parameters: {'hidden': 27, 'lr': 0.0011212341069709974}. [0m
-    [32m[I 2022-05-20 13:51:27,968][0m Trial 10 finished with values: [0.10625120252370834, 0.8863398808613199] and parameters: {'hidden': 58, 'lr': 0.00034176155642923347}. [0m
-    [32m[I 2022-05-20 13:51:31,904][0m Trial 11 finished with values: [0.21750402450561523, 0.76732934246445] and parameters: {'hidden': 41, 'lr': 3.517259064922903e-05}. [0m
-    [32m[I 2022-05-20 13:51:35,822][0m Trial 12 finished with values: [0.11224780231714249, 0.8799251227392642] and parameters: {'hidden': 35, 'lr': 0.07888476872133862}. [0m
-    [32m[I 2022-05-20 13:51:39,741][0m Trial 13 finished with values: [0.10695189237594604, 0.8855903251848712] and parameters: {'hidden': 46, 'lr': 0.00024686459105001754}. [0m
-    [32m[I 2022-05-20 13:51:43,693][0m Trial 14 finished with values: [0.23025362193584442, 0.7536907262907184] and parameters: {'hidden': 95, 'lr': 1.9380919179481262e-05}. [0m
-    [32m[I 2022-05-20 13:51:47,622][0m Trial 15 finished with values: [0.09920890629291534, 0.8938732306639615] and parameters: {'hidden': 43, 'lr': 0.00045262888697930056}. [0m
-    [32m[I 2022-05-20 13:51:51,549][0m Trial 16 finished with values: [0.09980906546115875, 0.8932312200725306] and parameters: {'hidden': 54, 'lr': 0.01287217852078245}. [0m
-    [32m[I 2022-05-20 13:51:55,493][0m Trial 17 finished with values: [0.09878876805305481, 0.8943226690954162] and parameters: {'hidden': 81, 'lr': 0.007277900298990264}. [0m
-    [32m[I 2022-05-20 13:51:59,447][0m Trial 18 finished with values: [0.11027050018310547, 0.8820403149045767] and parameters: {'hidden': 63, 'lr': 0.0003860314492517632}. [0m
-    [32m[I 2022-05-20 13:52:03,387][0m Trial 19 finished with values: [0.10664206743240356, 0.8859217647289205] and parameters: {'hidden': 72, 'lr': 0.06590413505394323}. [0m
-
-
-The resulting plot can be a bit of a puzzle to figure out. Just looking at the loss, the high values indicate bad results. If for a certain hyperparameter a whole region (usually on the left or right hand side of the plot) has bad results, that is an indication the underperformance could have been caused by setting the hyperparameter in that region. However, if another hyperparameter is already causing a bad result, you should disregard that in the analysis of the other hyperparameters. In the future, we may provide a more clever mechanism for this analysis.
-
-In this example, you should see that learning rates below $10e-4$ are underperforming, but also that learning rates close to $1e-1$ become too big. In the analysis of the hidden layer size, you should ignore the trails that are underperforming due to a wrong learning rate. Then it appears there is a trend that higher hidden size values perform better. We should rerun with even higher values to find the optimum.
-
+`plot_hyperparameters` shows every hyperparameter against the result of the trials. Darker points are earlier trials. If a whole region of a hyperparameter performs poorly, you can leave it out of the search space in a next study.
 
 ```python
-study.plot_hyperparameters()
-```
-
-
-    
-![png](Train_files/Train_53_0.png)
-    
-
-
-You can also view the flat results in a DataFrame.
-
-
-```python
-study.results()
-```
-
-
-
-
-<div>
-<style scoped>
-    .dataframe tbody tr th:only-of-type {
-        vertical-align: middle;
-    }
-
-    .dataframe tbody tr th {
-        vertical-align: top;
-    }
-
-    .dataframe thead th {
-        text-align: right;
-    }
-</style>
-<table border="1" class="dataframe">
-  <thead>
-    <tr style="text-align: right;">
-      <th></th>
-      <th>trial</th>
-      <th>parameter</th>
-      <th>parametersetting</th>
-      <th>target</th>
-      <th>targetvalue</th>
-    </tr>
-  </thead>
-  <tbody>
-    <tr>
-      <th>0</th>
-      <td>0</td>
-      <td>hidden</td>
-      <td>13.000000</td>
-      <td>loss</td>
-      <td>0.145850</td>
-    </tr>
-    <tr>
-      <th>1</th>
-      <td>0</td>
-      <td>hidden</td>
-      <td>13.000000</td>
-      <td>r2_score</td>
-      <td>0.839916</td>
-    </tr>
-    <tr>
-      <th>2</th>
-      <td>0</td>
-      <td>lr</td>
-      <td>0.001018</td>
-      <td>loss</td>
-      <td>0.145850</td>
-    </tr>
-    <tr>
-      <th>3</th>
-      <td>0</td>
-      <td>lr</td>
-      <td>0.001018</td>
-      <td>r2_score</td>
-      <td>0.839916</td>
-    </tr>
-    <tr>
-      <th>4</th>
-      <td>1</td>
-      <td>hidden</td>
-      <td>1.000000</td>
-      <td>loss</td>
-      <td>0.170760</td>
-    </tr>
-    <tr>
-      <th>5</th>
-      <td>1</td>
-      <td>hidden</td>
-      <td>1.000000</td>
-      <td>r2_score</td>
-      <td>0.812575</td>
-    </tr>
-    <tr>
-      <th>6</th>
-      <td>1</td>
-      <td>lr</td>
-      <td>0.075344</td>
-      <td>loss</td>
-      <td>0.170760</td>
-    </tr>
-    <tr>
-      <th>7</th>
-      <td>1</td>
-      <td>lr</td>
-      <td>0.075344</td>
-      <td>r2_score</td>
-      <td>0.812575</td>
-    </tr>
-    <tr>
-      <th>8</th>
-      <td>2</td>
-      <td>hidden</td>
-      <td>76.000000</td>
-      <td>loss</td>
-      <td>0.599156</td>
-    </tr>
-    <tr>
-      <th>9</th>
-      <td>2</td>
-      <td>hidden</td>
-      <td>76.000000</td>
-      <td>r2_score</td>
-      <td>0.342371</td>
-    </tr>
-    <tr>
-      <th>10</th>
-      <td>2</td>
-      <td>lr</td>
-      <td>0.000013</td>
-      <td>loss</td>
-      <td>0.599156</td>
-    </tr>
-    <tr>
-      <th>11</th>
-      <td>2</td>
-      <td>lr</td>
-      <td>0.000013</td>
-      <td>r2_score</td>
-      <td>0.342371</td>
-    </tr>
-  </tbody>
-</table>
-</div>
-
-
-
-
-```python
-
+plot_hyperparameters(study, targets='r2')
 ```

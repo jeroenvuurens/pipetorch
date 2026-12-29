@@ -34,9 +34,8 @@ setup(
      keywords=['PyTorch', 'SKLearn', 'Machine Learning', 'Neural Network', 'Predictive Analytics'],
      install_requires=['torch<2.16', 'torchvision', 'numpy', 'scikit-learn', 'matplotlib', 'pandas', 'tqdm', 'iterative-stratification', 'seaborn', 'torcheval'],
      extras_require={
-         'tune': ['optuna'],
          'gpu': ['GPUtil'],
-         'test': ['pytest'],
+         'test': ['pytest', 'optuna'],
      },
      classifiers=alpha
  )
