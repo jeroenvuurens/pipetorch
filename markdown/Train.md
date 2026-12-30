@@ -17,8 +17,8 @@ In this example, we will train a model to predict mpg for the autompg dataset. L
 
 
 ```python
-from pipetorch.data import read_from_kaggle
-from pipetorch.model import MultiLayerPerceptron
+from pipetorch import DFrame
+from pipetorch.model import Perceptron
 from pipetorch.train import *
 from sklearn.metrics import r2_score
 from torch import nn
@@ -29,14 +29,14 @@ from torch import nn
 
 
 ```python
-df = read_from_kaggle('uciml/autompg-dataset')
-df = df.drop(columns=['car name', 'horsepower']).columny('mpg').split(0.2).scale()
+df = DFrame.read_from_kaggle('uciml/autompg-dataset')
+df = df.drop(columns=['car name', 'horsepower']).columny('mpg').split(valid_size=0.2).scale()
 db = df.to_databunch(batch_size=32)
 ```
 
 
 ```python
-model = MultiLayerPerceptron(6, 100, 1)   # 6 features, 1 target, hidden layer 100
+model = Perceptron(6, 100, 1)   # 6 features, 1 target, hidden layer 100
 ```
 
 
@@ -133,8 +133,8 @@ The quick example shows how this can be used with a Databunch. In this alternati
 
 
 ```python
-from pipetorch.data import read_from_kaggle
-from pipetorch.model import MultiLayerPerceptron
+from pipetorch import DFrame
+from pipetorch.model import Perceptron
 from pipetorch.train import *
 from sklearn.metrics import r2_score
 from torch import nn
@@ -142,15 +142,15 @@ from torch import nn
 
 
 ```python
-df = read_from_kaggle('uciml/autompg-dataset')
-df = df.drop(columns=['car name', 'horsepower']).columny('mpg').split(0.2).scale()
+df = DFrame.read_from_kaggle('uciml/autompg-dataset')
+df = df.drop(columns=['car name', 'horsepower']).columny('mpg').split(valid_size=0.2).scale()
 train_dl = df.train.to_dataloader(batch_size=32)
 valid_dl = df.valid.to_dataloader(batch_size=len(df.valid))
 ```
 
 
 ```python
-model = MultiLayerPerceptron(6, 100, 1)   # 6 features, 1 target, hidden layer 100
+model = Perceptron(6, 100, 1)   # 6 features, 1 target, hidden layer 100
 ```
 
 
@@ -160,12 +160,12 @@ t = Trainer(model, nn.MSELoss(), train_dl, valid_dl, metrics=r2_score, gpu=True,
 
 
 ```python
-t.train(100, 1e-4, silent=True, log={'custom':'my value'})
+t.train(100, 1e-4, silent=True, annotation={'custom':'my value'})
 ```
 
 ### results
 
-The values for the loss function and metrics will be stored atthe end of every cycle in a PipeTorch Evaluator, that uses a DataFrame to log all results. If you want to access these for an alternative way to diagnose training, you can access the raw data through `r.evaluator.results`. You can use the `log` parameter on [train()](train()) to record additional information.
+The values for the loss function and metrics will be stored atthe end of every cycle in a PipeTorch Evaluator, that uses a DataFrame to log all results. If you want to access these for an alternative way to diagnose training, you can access the raw data through `r.evaluator.results`. You can use the `annotation` parameter on [train()](train()) to record additional information.
 
 
 ```python
@@ -261,8 +261,8 @@ Args:
 
 
 ```python
-from pipetorch.data import read_from_kaggle
-from pipetorch.model import MultiLayerPerceptron
+from pipetorch import DFrame
+from pipetorch.model import Perceptron
 from pipetorch.train import *
 from sklearn.metrics import r2_score
 from torch import nn
@@ -270,14 +270,14 @@ from torch import nn
 
 
 ```python
-df = read_from_kaggle('uciml/autompg-dataset')
-df = df.drop(columns=['car name', 'horsepower']).columny('mpg').split(0.2).scale()
+df = DFrame.read_from_kaggle('uciml/autompg-dataset')
+df = df.drop(columns=['car name', 'horsepower']).columny('mpg').split(valid_size=0.2).scale()
 db = df.to_databunch(batch_size=32)
 ```
 
 
 ```python
-model = MultiLayerPerceptron(6, 100, 1)   # 6 features, 1 target, hidden layer 100
+model = Perceptron(6, 100, 1)   # 6 features, 1 target, hidden layer 100
 ```
 
 
@@ -346,8 +346,8 @@ When working with committed models, you can use the following functions to work 
 
 
 ```python
-from pipetorch.data import read_from_kaggle
-from pipetorch.model import MultiLayerPerceptron
+from pipetorch import DFrame
+from pipetorch.model import Perceptron
 from pipetorch.train import *
 from sklearn.metrics import r2_score
 from torch import nn
@@ -355,14 +355,14 @@ from torch import nn
 
 
 ```python
-df = read_from_kaggle('uciml/autompg-dataset')
-df = df.drop(columns=['car name', 'horsepower']).columny('mpg').split(0.2).scale()
+df = DFrame.read_from_kaggle('uciml/autompg-dataset')
+df = df.drop(columns=['car name', 'horsepower']).columny('mpg').split(valid_size=0.2).scale()
 db = df.to_databunch(batch_size=32)
 ```
 
 
 ```python
-model = MultiLayerPerceptron(6, 100, 1)   # 6 features, 1 target, hidden layer 100
+model = Perceptron(6, 100, 1)   # 6 features, 1 target, hidden layer 100
 ```
 
 
@@ -445,8 +445,8 @@ Args:
 
 
 ```python
-from pipetorch.data import read_from_kaggle
-from pipetorch.model import MultiLayerPerceptron
+from pipetorch import DFrame
+from pipetorch.model import Perceptron
 from pipetorch.train import *
 from sklearn.metrics import r2_score
 from torch import nn
@@ -454,14 +454,14 @@ from torch import nn
 
 
 ```python
-df = read_from_kaggle('uciml/autompg-dataset')
-df = df.drop(columns=['car name', 'horsepower']).columny('mpg').split(0.2).scale()
+df = DFrame.read_from_kaggle('uciml/autompg-dataset')
+df = df.drop(columns=['car name', 'horsepower']).columny('mpg').split(valid_size=0.2).scale()
 db = df.to_databunch(batch_size=32)
 ```
 
 
 ```python
-model = MultiLayerPerceptron(6, 100, 1)   # 6 features, 1 target, hidden layer 100
+model = Perceptron(6, 100, 1)   # 6 features, 1 target, hidden layer 100
 ```
 
 

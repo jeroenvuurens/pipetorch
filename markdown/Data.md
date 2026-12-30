@@ -59,7 +59,7 @@ Returns: DFrame
 
 
 ```python
-wine = DFrame.read_csv('https://osf.io/8fwaj/download')
+wine = DFrame.read_from_kaggle('uciml/red-wine-quality-cortez-et-al-2009')
 wine
 ```
 
@@ -497,7 +497,7 @@ The example below creates 5 equally sized folds. Calls to df.fold(i) will set th
 
 
 ```python
-wine = DFrame.read_csv('https://osf.io/8fwaj/download')
+wine = DFrame.read_from_kaggle('uciml/red-wine-quality-cortez-et-al-2009')
 wine = wine.folds(5)
 for i in range(5):
     print(wine.fold(i).valid.head(2))
@@ -528,19 +528,21 @@ split only applies to the train part.
 
 ```
 Example:
-    df.split(0.2, stratify='city')
+    df.split(valid_size=0.2, stratify='city')
         splits the train data in a 80%/20% train/valid part. Stratify attempts to populate both parts 
         with the same proportion over each value of the column city
+    df.split(0.2)
+        splits the train data in a 80%/20% train/test part
     df.split(0.2, 0.2)
         splits the train data in a 60%/20%/20% train/valid/test split
 
 Args:
-    valid_size: float (None)
-        the fraction of the dataset that is used for the validation set.
     test_size: float (None)
         the fraction of the dataset that is used for the test set. When combined with folds
         if 1 > test_size > 0, the test set is split before the remainder is divided in folds 
         to apply n-fold cross validation.
+    valid_size: float (None)
+        the fraction of the dataset that is used for the validation set.
     shuffle: bool (None)
         shuffle the rows before splitting. None means True unless sequence() is called to process
         the data as a (time) series.
@@ -554,12 +556,12 @@ Returns: copy of DFrame
     schedules the rows to be split into a train, valid and (optionally) test set.
 ```
 
-The example below splits the train data in a 60%/20%/20% train/valid/test split.
+The example below splits the data in a 80%/20% train/valid split.
 
 
 ```python
-wine = DFrame.read_csv('https://osf.io/8fwaj/download')
-wine = wine.split(0.2)
+wine = DFrame.read_from_kaggle('uciml/red-wine-quality-cortez-et-al-2009')
+wine = wine.split(valid_size=0.2)
 len(wine.train), len(wine.valid)
 ```
 
@@ -755,7 +757,7 @@ mpg
 
 ```python
 mpg = DFrame.read_from_kaggle('uciml/autompg-dataset')
-mpg = mpg.split(0.2, stratify=['cylinders', 'origin'])
+mpg = mpg.split(valid_size=0.2, stratify=['cylinders', 'origin'])
 ```
 
 
@@ -827,7 +829,7 @@ By default, PipeTorch assumes that the last column is the target variable. All c
 
 
 ```python
-wine = DFrame.read_csv('https://osf.io/8fwaj/download')
+wine = DFrame.read_from_kaggle('uciml/red-wine-quality-cortez-et-al-2009')
 wine = wine.columny('quality')
 ```
 
@@ -856,8 +858,8 @@ Return: copy of DFrame
 
 
 ```python
-wine = DFrame.read_csv('https://osf.io/8fwaj/download')
-wine.split(0.2).scale().head() # scaling is configured, yet not visible in the DataFrame
+wine = DFrame.read_from_kaggle('uciml/red-wine-quality-cortez-et-al-2009')
+wine.split(valid_size=0.2).scale().head() # scaling is configured, yet not visible in the DataFrame
 ```
 
     Downloading https://osf.io/8fwaj/download
@@ -967,8 +969,8 @@ Returns: copy of DFrame
 
 
 ```python
-wine = DFrame.read_csv('https://osf.io/8fwaj/download')
-wine = wine.split(0.2).balance()
+wine = DFrame.read_from_kaggle('uciml/red-wine-quality-cortez-et-al-2009')
+wine = wine.split(valid_size=0.2).balance()
 ```
 
     Downloading https://osf.io/8fwaj/download
@@ -1040,7 +1042,7 @@ The example below selects just the $pH$ column as input feature, adds 2nd degree
 
 
 ```python
-wine = DFrame.read_csv('https://osf.io/8fwaj/download')
+wine = DFrame.read_from_kaggle('uciml/red-wine-quality-cortez-et-al-2009')
 wine.columnx('pH').polynomials(degree=2).train_X
 ```
 
@@ -1090,7 +1092,7 @@ mpg['brand'] = mpg['car name'].apply(lambda n: n.split()[0])
 
 
 ```python
-mpg[['brand', 'car name', 'mpg']].split(0.2).category('brand').valid_X[:10]
+mpg[['brand', 'car name', 'mpg']].split(valid_size=0.2).category('brand').valid_X[:10]
 ```
 
 
@@ -1131,7 +1133,7 @@ Returns: DFrame
 ```python
 mpg = DFrame.read_from_kaggle('uciml/autompg-dataset')
 mpg['brand'] = mpg['car name'].apply(lambda n: n.split()[0])
-mpg[['brand', 'mpg']].split(0.2).dummies('brand').valid_X[:5]
+mpg[['brand', 'mpg']].split(valid_size=0.2).dummies('brand').valid_X[:5]
 ```
 
 
@@ -1243,7 +1245,7 @@ Args:
 
 
 ```python
-wine = DFrame.read_csv('https://osf.io/8fwaj/download')
+wine = DFrame.read_from_kaggle('uciml/red-wine-quality-cortez-et-al-2009')
 wine[['pH', 'alcohol', 'quality']].train.scatter2d_class()
 ```
 
@@ -1334,7 +1336,7 @@ In the example below, a Decision Tree is fitted on the wine dataset, and the dec
 
 
 ```python
-wine = DFrame.read_csv('https://osf.io/8fwaj/download')
+wine = DFrame.read_from_kaggle('uciml/red-wine-quality-cortez-et-al-2009')
 wine = wine[['pH', 'alcohol', 'quality']]
 wine.quality = wine.quality > 5
 ```
@@ -1367,8 +1369,8 @@ To prepare the data as a numpy array, you can access the properties `.train_X`, 
 
 
 ```python
-wine = DFrame.read_csv('https://osf.io/8fwaj/download')
-wine = wine[['pH', 'alcohol', 'quality']].scale().split(0.2)
+wine = DFrame.read_from_kaggle('uciml/red-wine-quality-cortez-et-al-2009')
+wine = wine[['pH', 'alcohol', 'quality']].scale().split(valid_size=0.2)
 wine.quality = wine.quality > 5
 ```
 
@@ -1467,8 +1469,8 @@ To prepare the data as a PyTorch DataLoader, you can use `.to_dataloader()`. Alt
 
 
 ```python
-wine = DFrame.read_csv('https://osf.io/8fwaj/download')
-wine = wine[['pH', 'alcohol', 'quality']].scale().split(0.2)
+wine = DFrame.read_from_kaggle('uciml/red-wine-quality-cortez-et-al-2009')
+wine = wine[['pH', 'alcohol', 'quality']].scale().split(valid_size=0.2)
 wine.quality = wine.quality > 5
 ```
 
@@ -1485,11 +1487,11 @@ Then we can train a PyTorch model on it.
 
 
 ```python
-from pipetorch.model import MultiLayerPerceptron_BinaryClass
+from pipetorch.model import Perceptron
 from pipetorch.train import Trainer
 from sklearn.metrics import f1_score
 from torch import nn
-model = MultiLayerPerceptron_BinaryClass(2, 1)
+model = Perceptron(2, 1, last_activation=nn.Sigmoid())
 trainer = Trainer(model, nn.BCELoss(), train_dl, valid_dl, metrics=f1_score)
 trainer.train(100, 1e-2, cycle=10)
 ```

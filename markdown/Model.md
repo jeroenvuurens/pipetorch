@@ -35,7 +35,7 @@ Args:
 
 ```python
 from pipetorch.data import DFrame, dam_outflow
-from pipetorch.model import MultiLayerPerceptron
+from pipetorch.model import Perceptron
 from pipetorch.train import *
 from sklearn.metrics import r2_score
 from torch import nn
@@ -47,13 +47,13 @@ from torch import nn
 
 ```python
 df = dam_outflow()
-df = df.split(0.2).scale()
+df = df.split(valid_size=0.2).scale()
 db = df.to_databunch(batch_size=32)
 ```
 
 
 ```python
-model = MultiLayerPerceptron(1, 100, 1)   # 6 features, 1 target, hidden layer 100
+model = Perceptron(1, 100, 1)   # 6 features, 1 target, hidden layer 100
 ```
 
 

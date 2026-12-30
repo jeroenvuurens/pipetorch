@@ -22,8 +22,9 @@ We will give an example here with SKlearn, and then one with PyTorch.
 ```python
 from torch import nn                    
 from pipetorch.train import *
-from pipetorch.data import read_from_kaggle, create_kaggle_authentication
-from pipetorch.model import MultiLayerPerceptron_BinaryClass
+from pipetorch import DFrame
+from pipetorch.data import create_kaggle_authentication
+from pipetorch.model import Perceptron
 from sklearn.linear_model import LogisticRegression
 from sklearn.metrics import f1_score
 ```
@@ -41,10 +42,10 @@ Note: if you install PipeTorch on your own machine, you will need to (1) registe
 
 
 ```python
-df = read_from_kaggle('uciml/red-wine-quality-cortez-et-al-2009') 
+df = DFrame.read_from_kaggle('uciml/red-wine-quality-cortez-et-al-2009') 
 ```
 
-The data is read as an extended DataFrame. We can use Pandas to select and clean the data. Then for the daa preparation, we can use functions that PipeTorch added to this DataFrame, to `split` the dataset in a 80%-20% train/valid split and to `scale` the variables (by default with a StandardScaler). 
+The data is read as an extended DataFrame. We can use Pandas to select and clean the data. Then for the daa preparation, we can use functions that PipeTorch added to this DataFrame, to `split` the dataset in a 80%-20% train/valid split (`valid_size=0.2`; without a name, `split(0.2)` sets aside a test set instead) and to `scale` the variables (by default with a StandardScaler). 
 
 The call to `columny()` is optional, by default PipeTorch will use the last column as target variable and output this as a column vector. Actually, that is how PyTorch likes it, some SKLearn models will throw a warning if you do not pass y as a row vector, and the `vector=True` will give that and thus supress the warning.
 
@@ -52,7 +53,7 @@ The call to `columny()` is optional, by default PipeTorch will use the last colu
 ```python
 df = df[['alcohol', 'pH', 'quality']]
 df.quality = df.quality > 5
-df = df.split(0.2).scale().columny('quality', vector=True)
+df = df.split(valid_size=0.2).scale().columny('quality', vector=True)
 ```
 
 The splits are avialable as `df.train` and `df.valid`. You can visualize these subsets with a few `plot` and `scatter` functions. By default, PipeTorch will use the last column as the target variable, which in the scatter2d_class is used as the class label. The first two features will be used on the axis. In the background, matplotlib is used and any argument is passed, so `s=2` will set the size.
@@ -131,7 +132,7 @@ You can of course write your own model in PyTorch, but PipeTorch model also has 
 
 
 ```python
-model = MultiLayerPerceptron_BinaryClass(2, 1)
+model = Perceptron(2, 1, last_activation=nn.Sigmoid())
 ```
 
 
@@ -142,7 +143,7 @@ model
 
 
 
-    MultiLayerPerceptron_BinaryClass(
+    Perceptron(
       (w1): Linear(in_features=2, out_features=1, bias=True)
       (activation1): Sigmoid()
     )
@@ -211,7 +212,7 @@ We can run the evaluation the same way. From the DataBunch, `.valid_X` will prep
 
 
 ```python
-valid_y_pred = torch.round(model(db.valid_X))
+valid_y_pred = torch.round(model(db.valid_X)).detach()
 f1_score(df.valid.y, valid_y_pred)
 ```
 
