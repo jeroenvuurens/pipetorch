@@ -2827,8 +2827,8 @@ class Trainer:
 class BatchManager:
     """
     Assigns the trainers that train together to devices, and copies every batch
-    once to each device that is used. See pipetorch.devices for how many cards
-    a session may use.
+    once to each device that is used. See pipetorch.devices for which cards
+    are used.
     """
     def __init__(self, lead):
         self.lead = lead
@@ -2845,7 +2845,10 @@ class BatchManager:
             devices = [first]
         else:
             others = [ i for i in free_gpus() if i != first.index ]
-            devices = [first] + [ torch.device(f'cuda:{i}') for i in others[:max_gpus() - 1] ]
+            limit = max_gpus()
+            if limit is not None:
+                others = others[:limit - 1]
+            devices = [first] + [ torch.device(f'cuda:{i}') for i in others ]
         # spread the largest models first
         for i, t in enumerate(sorted(auto, key=lambda t: -t.model_size)):
             device = devices[i % len(devices)]

@@ -1,11 +1,11 @@
 """Choosing GPU cards.
 
-A session uses one card by default, also when many models are trained together
-with cotrainers. On a shared server the administrator can allow more cards with
-the file /etc/pipetorch.ini:
+A single model trains on the least busy card. Models that are trained together
+with cotrainers are spread over all cards that have room. On a shared server the
+administrator can limit that with the file /etc/pipetorch.ini:
 
     [gpu]
-    max_gpus = 2
+    max_gpus = 1
 
 To restrict PipeTorch (and PyTorch) to specific cards, set CUDA_VISIBLE_DEVICES
 before torch is imported.
@@ -23,10 +23,11 @@ MAX_MEMORY = 0.8
 
 
 def max_gpus():
-    """The number of cards that one session may use for cotraining."""
+    """The maximum number of cards for cotraining, or None when there is no limit."""
     config = configparser.ConfigParser()
     config.read(CONFIG_FILE)
-    return max(1, config.getint('gpu', 'max_gpus', fallback=1))
+    limit = config.getint('gpu', 'max_gpus', fallback=None)
+    return None if limit is None else max(1, limit)
 
 
 def _nvidia_smi():

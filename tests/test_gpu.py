@@ -1,11 +1,13 @@
 """Tests that need a CUDA card. They are skipped on machines without one.
 
-On a shared server, limit them to one card: CUDA_VISIBLE_DEVICES=0 pytest tests
+On a shared server, limit the cards: CUDA_VISIBLE_DEVICES=3,4 pytest tests
+The tests that spread models over cards need two of them.
 """
 import pytest
 import torch
 from torch import nn
 
+from pipetorch import devices
 from pipetorch.train import Trainer
 
 from conftest import linear
@@ -71,9 +73,55 @@ def test_many_cotrainers(regression_db):
     assert len(losses(lead)) == 20
 
 
-def test_cotraining_stays_on_one_card(regression_db):
+two_cards = pytest.mark.skipif(torch.cuda.device_count() < 2, reason='needs two CUDA cards')
+
+
+def test_cotraining_can_be_limited_to_one_card(regression_db, monkeypatch, tmp_path):
+    (tmp_path / 'pipetorch.ini').write_text('[gpu]\nmax_gpus = 1\n')
+    monkeypatch.setattr(devices, 'CONFIG_FILE', str(tmp_path / 'pipetorch.ini'))
     lead = Trainer.multi(linear(), nn.MSELoss(), db=regression_db,
                          lrs=[0.1, 0.05, 0.01, 0.005], silent=True)
     lead.train(1, pbar=False)
     assert len({t.device for t in lead.alltrainers}) == 1
 
+
+
+@two_cards
+def test_cotraining_spreads_over_cards(regression_db, monkeypatch, tmp_path):
+    monkeypatch.setattr(devices, 'CONFIG_FILE', str(tmp_path / 'no.ini'))
+    lead = Trainer.multi(linear(), nn.MSELoss(), db=regression_db,
+                         lrs=[0.1, 0.05, 0.01, 0.005], silent=True)
+    lead.train(5, pbar=False)
+    assert len({t.device for t in lead.alltrainers}) == 2
+    assert all(next(t.model.parameters()).device == t.device for t in lead.alltrainers)
+    assert len(losses(lead)) == 4
+
+
+@two_cards
+@pytest.mark.parametrize('cotrainer_hidden', [0, 64])
+def test_spread_cotraining_equals_training_alone(regression_db, monkeypatch, tmp_path, cotrainer_hidden):
+    # with a larger cotrainer, the lead is the one that moves to the second card
+    monkeypatch.setattr(devices, 'CONFIG_FILE', str(tmp_path / 'no.ini'))
+
+    def model(hidden):
+        torch.manual_seed(1)
+        if not hidden:
+            return linear()
+        return nn.Sequential(nn.Linear(2, hidden), nn.ReLU(), nn.Linear(hidden, 1))
+
+    def alone(hidden, lr):
+        t = Trainer(model(hidden), nn.MSELoss(), db=regression_db, silent=True, lr=lr)
+        torch.manual_seed(2)
+        t.train(3, pbar=False)
+        return t
+
+    expected = [alone(0, 0.05), alone(cotrainer_hidden, 0.01)]
+    lead = Trainer(model(0), nn.MSELoss(), db=regression_db, silent=True, lr=0.05)
+    lead.cotrain(model(cotrainer_hidden), nn.MSELoss(), lr=0.01)
+    torch.manual_seed(2)
+    lead.train(3, pbar=False)
+
+    assert len({t.device for t in lead.alltrainers}) == 2
+    for together, single in zip(lead.alltrainers, expected):
+        for a, b in zip(together.model.parameters(), single.model.parameters()):
+            torch.testing.assert_close(a.cpu(), b.cpu(), atol=1e-4, rtol=0)

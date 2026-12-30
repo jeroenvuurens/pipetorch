@@ -31,8 +31,8 @@ def test_only_visible_cards_are_used(server, setting, expected):
     assert devices.free_gpus() == expected
 
 
-def test_one_card_unless_the_administrator_allows_more(monkeypatch, tmp_path):
+def test_no_limit_unless_the_administrator_sets_one(monkeypatch, tmp_path):
     monkeypatch.setattr(devices, 'CONFIG_FILE', str(tmp_path / 'pipetorch.ini'))
-    assert devices.max_gpus() == 1
+    assert devices.max_gpus() is None
     (tmp_path / 'pipetorch.ini').write_text('[gpu]\nmax_gpus = 3\n')
     assert devices.max_gpus() == 3
