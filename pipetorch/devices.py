@@ -16,7 +16,8 @@ import subprocess
 
 import torch
 
-CONFIG_FILE = '/etc/pipetorch.ini'
+from pipetorch.helper import CONFIG_FILE
+
 # cards that are busier than this are not selected
 MAX_LOAD = 0.7
 MAX_MEMORY = 0.8

@@ -23,8 +23,9 @@ def home(tmp_path, monkeypatch):
     monkeypatch.setenv('HOME', str(tmp_path))
     (tmp_path / 'work').mkdir()
     monkeypatch.chdir(tmp_path / 'work')  # '../input' is checked first (Kaggle notebooks)
-    (tmp_path / 'tmp').mkdir()
-    monkeypatch.setattr(helper, 'TMP_ROOT', tmp_path / 'tmp')
+    # never use the cache of the machine that runs the tests
+    (tmp_path / 'pipetorch.ini').write_text(f'[datasets]\ncache = {tmp_path}/cache/pipetorch-datasets\n')
+    monkeypatch.setattr(helper, 'CONFIG_FILE', str(tmp_path / 'pipetorch.ini'))
     return tmp_path / 'notebooks'
 
 
@@ -99,12 +100,12 @@ def test_missing_dataset_goes_to_a_writable_shared_folder(home, downloads, reade
     assert READERS[reader]('owner/wine').source[0] == 'download'
     assert downloads == ['owner/wine']
     assert mode(home / 'datasetsshared' / 'wine') == 0o755
-    assert mode(home / 'datasetsshared' / 'wine' / 'data.csv') == 0o644
+    assert mode(home / 'datasetsshared' / 'wine' / 'data.csv') == 0o444
     assert not (home / 'datasets').exists()
 
 
 @pytest.mark.parametrize('reader', READERS)
-def test_missing_dataset_goes_to_tmp_and_is_reused_by_others(home, read_only_shared, downloads,
+def test_missing_dataset_goes_to_the_cache_and_is_reused_by_others(home, read_only_shared, downloads,
                                                              monkeypatch, reader):
     assert READERS[reader]('owner/wine').source[0] == 'download'
     monkeypatch.setenv('HOME', str(home.parent / 'other'))   # another user
@@ -112,10 +113,10 @@ def test_missing_dataset_goes_to_tmp_and_is_reused_by_others(home, read_only_sha
     (home.parent / 'other' / 'notebooks' / 'datasetsshared').chmod(0o555)
     assert READERS[reader]('owner/wine').source[0] == 'download'
     assert downloads == ['owner/wine']
-    cached = helper.path_tmp('owner/wine')
-    assert mode(helper.path_tmp()) == 0o1777
+    cached = helper.path_cache('owner/wine')
+    assert mode(helper.path_cache()) == 0o1777
     assert mode(cached) == 0o755
-    assert mode(cached / 'data.csv') == 0o644
+    assert mode(cached / 'data.csv') == 0o444
     assert not (home / 'datasets').exists()
 
 
@@ -154,7 +155,17 @@ def test_failed_download_leaves_nothing_behind(home, read_only_shared, monkeypat
     monkeypatch.setattr(KaggleDataset, '_download', broken)
     with pytest.raises(ConnectionError):
         read_from_kaggle('owner/wine')
-    assert list(helper.path_tmp().iterdir()) == []
+    assert list(helper.path_cache().iterdir()) == []
+
+
+def test_cache_is_in_tmp_without_configuration(home, monkeypatch):
+    monkeypatch.setattr(helper, 'CONFIG_FILE', str(home / 'absent.ini'))
+    assert str(helper.path_cache('owner/wine')).endswith('tmp/pipetorch-datasets/wine')
+
+
+def test_downloads_in_the_user_folder_are_not_locked(home, downloads):
+    read_from_kaggle('owner/wine')
+    assert mode(home / 'datasets' / 'wine' / 'data.csv') == 0o644
 
 
 def test_shared_excel_file_is_used(home, monkeypatch):

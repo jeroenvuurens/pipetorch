@@ -7,7 +7,7 @@ from io import StringIO
 import pkgutil
 from zipfile import ZipFile
 from collections import Counter
-from pipetorch.helper import path_shared, path_user, path_tmp
+from pipetorch.helper import path_shared, path_user, path_cache
 
 def _has_files(path):
     """
@@ -19,10 +19,13 @@ def _has_files(path):
     except PermissionError:
         return False
 
-def _open_to_all(path):
-    """Lets every user read a downloaded dataset, only the owner can change it."""
+def _set_permissions(path, lock):
+    """
+    Lets every user read a downloaded dataset. With lock=True the files are made read-only,
+    so that a dataset that others use is not changed by accident.
+    """
     for p in [path, *path.rglob('*')]:
-        os.chmod(p, 0o755 if p.is_dir() else 0o644)
+        os.chmod(p, 0o755 if p.is_dir() else 0o444 if lock else 0o644)
 
 def create_kaggle_authentication(username, key):
     """
@@ -77,7 +80,7 @@ class KaggleDataset():
     in ~/notebooks/datasetsshared (shared between users) and then in ~/notebooks/datasets. When it
     is not found, it is downloaded to:
     - the shared folder, when you are allowed to write there,
-    - otherwise /tmp/pipetorch-datasets, where all users on the machine reuse it,
+    - otherwise the download cache (see path_cache), where all users on the machine reuse it,
     - ~/notebooks/datasets when there is no shared folder (e.g. on your own laptop).
 
     If the dataset is not cached, this functions requires a valid .kaggle/kaggle.json file, that you can 
@@ -142,8 +145,8 @@ class KaggleDataset():
             return f'https://www.kaggle.com/datasets/{self.id}'
         
     @property
-    def path_tmp(self):
-        return path_tmp() / self.id.split('/')[-1]
+    def path_cache(self):
+        return path_cache() / self.id.split('/')[-1]
 
     @property
     def path(self):
@@ -173,7 +176,7 @@ class KaggleDataset():
         if may_write_shared:
             target = self.path_shared
         elif has_shared:
-            target = self.path_tmp
+            target = self.path_cache
         else:
             target = self.path_user
         if self.force or not _has_files(target):
@@ -188,14 +191,14 @@ class KaggleDataset():
         root = target.parent
         if not root.is_dir():
             root.mkdir(parents=True, exist_ok=True)
-            if root == path_tmp():
+            if root == path_cache():
                 os.chmod(root, 0o1777)   # everyone may add datasets, only remove their own
         staging = Path(tempfile.mkdtemp(prefix=f'.{target.name}-', dir=root))
         try:
             self._download(staging)
             if not _has_files(staging):
                 raise ValueError(f'No files downloaded for {self.id}')
-            _open_to_all(staging)
+            _set_permissions(staging, lock=target != self.path_user)
             try:
                 if target.exists():
                     shutil.rmtree(target)
