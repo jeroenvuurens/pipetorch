@@ -16,6 +16,8 @@ We have organized PipeTorch in four modules with those names. Click on the links
 
 # Example
 
+The folder [examples](examples/README.md) has short notebooks that each show one technique.
+
 We will give an example here with SKlearn, and then one with PyTorch.
 
 
