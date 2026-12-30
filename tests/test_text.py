@@ -1,5 +1,7 @@
 """TextCollection with a Hugging Face tokenizer. The tokenizer here is a tiny one, so that
 nothing is downloaded."""
+from collections import Counter
+
 import numpy as np
 import pytest
 import torch
@@ -106,3 +108,12 @@ def test_from_csv_and_kaggle(tmp_path, monkeypatch, tokenizer):
     tc = TextCollection.from_kaggle('owner/news', 'train.csv', shared=False, tokenizer=tokenizer)
     assert [label for label, _ in tc.train] == ['sport', 'economy']
     assert len(tc.labels) == 2
+
+
+def test_most_common_tokens_for_a_plot(news):
+    """The embedding plot of the lesson: index the split train set and look up the words."""
+    tc = news.split(0.2)
+    counts = Counter(t for i in range(len(tc.train)) for t in tc.encode_sentence(tc.train[i][1]))
+    common = [token for token, _ in counts.most_common(3)]
+    words = tc.vocab.get_itos()
+    assert len(common) == 3 and all(words[token] in WORDS for token in common)
