@@ -1070,9 +1070,10 @@ class GroupedDSet(DataFrameGroupBy, _DSet):
     #_internal_names_set = PTDS._internal_names_set
 
     def __init__(self, data=None):
-        super().__init__(obj=data.obj, keys=data.keys, axis=data.axis, level=data.level, grouper=data.grouper, exclusions=data.exclusions,
+        # like GroupedDFrame: pandas 2 has no grouper or mutated argument anymore
+        super().__init__(obj=data.obj, keys=data.keys, level=data.level, exclusions=data.exclusions,
                 selection=data._selection, as_index=data.as_index, sort=data.sort, group_keys=data.group_keys,
-                observed=data.observed, mutated=data.mutated, dropna=data.dropna)
+                observed=data.observed, dropna=data.dropna)
 
     @property
     def _constructor(self):

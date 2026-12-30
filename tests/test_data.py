@@ -1,5 +1,8 @@
 import numpy as np
+import pandas as pd
 import pytest
+
+from pipetorch import DFrame
 
 
 def test_split_sizes_and_no_overlap(frame):
@@ -59,3 +62,22 @@ def test_to_databunch(frame):
     X, y = next(iter(db.train_dl))
     assert tuple(X.shape) == (16, 2)
     assert len(y) == 16
+
+
+@pytest.fixture
+def grouped():
+    return DFrame(pd.DataFrame({'g': [1] * 10 + [2] * 10, 'x': np.arange(20.), 'y': np.arange(20.)}))
+
+
+def test_group_a_subset(grouped):
+    train = grouped.split(valid_size=0.2, random_state=0).train
+    counts = train.groupby(by='g').x.count()
+    assert counts.sum() == 16
+    assert train.groupby('g').mean().shape == (2, 2)
+    assert [len(group) for _, group in train.groupby('g')] == list(counts)
+    assert len(train.groupby('g').get_group(2)) == counts[2]
+
+
+def test_sequences_per_group(grouped):
+    ds = grouped.sequence(3).train.groupby('g').to_dataset()
+    assert len(ds) == 2 * (10 - 3)                 # no window crosses a group
