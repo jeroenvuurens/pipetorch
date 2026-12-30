@@ -1450,7 +1450,7 @@ class Trainer:
     def list_train(self, folder=None, hash=True, filename=None, extension='train'):
         r = []
         for f in self.list_models(folder, hash=hash, filename=filename, extension=extension):
-            data = torch.load(ftr)
+            data = torch.load(f, map_location='cpu', weights_only=False)
             r.append((f.parts[-1], data['label'], data['metrics'], data['epoch'], 
                      data['model_params'], data['validloss'], data['validmetric'],
                      data['lr'], data['weight_decay'], data['torch_version'],
@@ -1641,7 +1641,9 @@ class Trainer:
         files = self.list_models(folder=folder, hash=hash, filename=filename, extension=extension)
         assert len(files) > 0, 'No matching file found'
         assert len(files) < 2, 'Multiple matching files found, use filename='
-        data = torch.load(files[0])
+        # the state contains numpy arrays, which torch >= 2.6 only loads with weights_only=False.
+        # Only load files that you trust: loading such a file can execute code.
+        data = torch.load(files[0], map_location='cpu', weights_only=False)
         self.load_state_dict(data)
         
     def load_state_dict(self, state):
@@ -1728,7 +1730,7 @@ class Trainer:
         if label in self._commit:
             self.load_state_dict(self._commit.pop(label))
         else:
-            print('commit point {label} not found')
+            print(f'commit point {label} not found')
     
     def checkout(self, label):
         """
@@ -1743,7 +1745,7 @@ class Trainer:
         if label in self._commit:
             self.load_state_dict(self._commit[label])
         else:
-            print('commit point {label} not found')
+            print(f'commit point {label} not found')
 
     def reset(self):
         """

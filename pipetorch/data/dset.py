@@ -456,7 +456,7 @@ class _DSet:
         """
 
         import torch
-        y = self._y_scaled[self.indices] if self._pt_vectory is None else self._y
+        y = self._y_scaled[self.indices] if self._pt_vectory is None else self.y
         if self._pt_dtype is None:
             return torch.tensor(y).type(torch.FloatTensor)
         if self._pt_dtype and np.issubdtype(self._pt_dtype, np.number):
@@ -783,7 +783,7 @@ class _DSet:
                 arguments that are passed to plt.plot
         """
         
-        self._df._evaluator().line(x=x, y=y, xlabel=xlabel, ylabel=ylabel, title=title, df=self, **kwargs)
+        self._df._create_evaluator().line(x=x, y=y, xlabel=xlabel, ylabel=ylabel, title=title, df=self, **kwargs)
     
     def scatter(self, x=None, y=None, xlabel = None, ylabel = None, title = None, **kwargs ):
         """
@@ -812,7 +812,7 @@ class _DSet:
             kwargs: dict
                 arguments that are passed to plt.plot
         """
-        self._df._evaluator().scatter(x=x, y=y, xlabel=xlabel, ylabel=ylabel, title=title, df=self, **kwargs)
+        self._df._create_evaluator().scatter(x=x, y=y, xlabel=xlabel, ylabel=ylabel, title=title, df=self, **kwargs)
     
     def scatter2d_class(self, x1=None, x2=None, y=None, xlabel=None, ylabel=None, title=None, loc='upper right', noise=0, **kwargs):
         """
@@ -851,7 +851,7 @@ class _DSet:
             kwargs: dict
                 arguments that are passed to plt.plot
         """
-        self._df._evaluator().scatter2d_class(x1=x1, x2=x2, y=y, xlabel=xlabel, ylabel=ylabel, title=title, loc=loc, noise=noise, df=self, **kwargs)
+        self._df._create_evaluator().scatter2d_class(x1=x1, x2=x2, y=y, xlabel=xlabel, ylabel=ylabel, title=title, loc=loc, noise=noise, df=self, **kwargs)
 
     def scatter2d_color(self, x1=None, x2=None, c=None, xlabel=None, ylabel=None, title=None, noise=0, **kwargs):
         """
@@ -890,7 +890,7 @@ class _DSet:
             kwargs: dict
                 arguments that are passed to plt.plot
         """
-        self._df._evaluator().scatter2d_color(x1=x1, x2=x2, c=c, xlabel=xlabel, ylabel=ylabel, title=title, noise=noise, df=self, **kwargs)
+        self._df._create_evaluator().scatter2d_color(x1=x1, x2=x2, c=c, xlabel=xlabel, ylabel=ylabel, title=title, noise=noise, df=self, **kwargs)
 
     def scatter2d_size(self, x1=None, x2=None, s=None, xlabel=None, ylabel=None, title=None, noise=0, **kwargs):
         """
@@ -929,7 +929,7 @@ class _DSet:
             kwargs: dict
                 arguments that are passed to plt.plot
         """
-        self._df._evaluator().scatter2d_size(x1=x1, x2=x2, s=s, xlabel=xlabel, ylabel=ylabel, title=title, noise=noise, df=self, **kwargs)
+        self._df._create_evaluator().scatter2d_size(x1=x1, x2=x2, s=s, xlabel=xlabel, ylabel=ylabel, title=title, noise=noise, df=self, **kwargs)
 
     def plot_boundary(self, predict, levels=[0.5]):
         """
@@ -951,7 +951,7 @@ class _DSet:
             kwargs: dict
                 arguments that are passed to plt.plot
         """
-        self._df._evaluator().plot_boundary(predict, levels=levels)
+        self._df._create_evaluator().plot_boundary(predict, levels=levels)
 
     def inspect(self):
         """

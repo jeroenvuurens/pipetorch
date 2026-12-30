@@ -180,7 +180,9 @@ class tqdm_trainer(tqdm):
         self.reportsleft = self._reports(epochs, cycle)
         self.batches_per_fold = self._batches(trainers, epochs, self.reportsleft, train_dl, valid_dl, test_dl)
         self.silent = silent
-        if not silent:
+        if silent:
+            self.total = self.folds * self.batches_per_fold  # also used when nothing is shown
+        else:
             super().__init__(desc=desc, total=self.folds * self.batches_per_fold, leave=leave)
 
     @property

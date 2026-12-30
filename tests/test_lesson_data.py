@@ -53,25 +53,21 @@ PLOTS = {
 }
 
 
-@pytest.mark.xfail(strict=True, raises=AttributeError,
-                   reason='bug: the plots of a DSet call DFrame._evaluator, which does not exist')
 @pytest.mark.parametrize('plot', PLOTS)
 def test_plot_a_part_of_the_data(plot):
     PLOTS[plot](dam_outflow().split(0.3, random_state=0).train)
 
 
-@pytest.mark.xfail(strict=True, raises=AttributeError,
-                   reason='bug: the plots of a DSet call DFrame._evaluator, which does not exist')
 def test_plot_classes_and_boundary(flowers):
     df = flowers.split(0.2, random_state=0)
     df.train.scatter2d_class(s=5, noise=0.1)
     df.train.plot_boundary(lambda X: np.zeros(len(X)))
 
 
-@pytest.mark.xfail(strict=True, raises=AttributeError,
-                   reason='bug: to_databunch fails after columny(vector=False)')
-def test_target_as_a_column(flowers):
-    flowers.columny(vector=False).split(0.2).to_databunch()
+@pytest.mark.parametrize('vector, shape', [(None, (48, 1)), (True, (48,)), (False, (48, 1))])
+def test_shape_of_the_target_tensor(flowers, vector, shape):
+    db = flowers.columny(vector=vector).split(0.2, random_state=0).to_databunch()
+    assert db.train_y.shape == shape
 
 
 def test_sequence_for_time_series():

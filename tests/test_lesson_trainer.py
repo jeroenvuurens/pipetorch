@@ -1,6 +1,4 @@
 """The Trainer as it is used in the lesson notebooks."""
-import pickle
-
 import matplotlib.pyplot as plt
 import numpy as np
 import pandas as pd
@@ -71,8 +69,6 @@ def test_lr_find(db):
     t.lr_find(lr=[1e-6, 1e-3], steps=5)
 
 
-@pytest.mark.xfail(strict=True, raises=pickle.UnpicklingError,
-                   reason='bug: torch >= 2.6 refuses to load what Trainer.save wrote')
 def test_save_and_load(db, tmp_path):
     t = make(db)
     t.train(2, lr=0.05)
@@ -80,6 +76,21 @@ def test_save_and_load(db, tmp_path):
     other = make(db)
     other.load(str(tmp_path), 'model')
     torch.testing.assert_close(other.predict(db.valid_X), t.predict(db.valid_X))
+
+
+def test_continue_training_after_loading_the_optimizer(db, tmp_path):
+    t = make(db)
+    t.train(2, lr=0.05)
+    t.save(str(tmp_path), 'model', optim=True)
+    assert list(make(db).list_train(str(tmp_path), filename='model').has_opt) == [True]
+    other = make(db)
+    other.load(str(tmp_path), 'model')
+    other.train(1, lr=0.05)
+
+
+def test_checkout_of_an_unknown_name(db, capsys):
+    make(db).checkout('nothing')
+    assert 'commit point nothing not found' in capsys.readouterr().out
 
 
 def test_databunch_as_third_argument(db):
@@ -98,8 +109,6 @@ def test_multi_with_a_list_of_models(db):
     assert all(c.metrics_optimum('loss')['loss'] < 0.8 for c in t.alltrainers)
 
 
-@pytest.mark.xfail(strict=True, raises=AttributeError,
-                   reason='bug: training several models with silent=True fails')
 def test_multi_silent(db):
     Trainer.multi([classifier(), classifier()], nn.BCELoss(), db=db, lrs=[1e-2, 1e-3],
                   halt_notebook=False, silent=True).train(1)
