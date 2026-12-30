@@ -959,7 +959,7 @@ class Trainer:
                     self._optimizer_class = Adadelta
                 elif self._optimizer_class.lower() == 'adagrad':
                     self._optimizer_class = Adagrad
-                elif self._optimizer_class.lower() == 'Adamax':
+                elif self._optimizer_class.lower() == 'adamax':
                     self._optimizer_class = Adamax
                 elif self._optimizer_class.lower() == 'lbfgs':
                     self._optimizer_class = LBFGS
@@ -1745,6 +1745,10 @@ class Trainer:
             print(f'Savfed the ONNX model as {path}')
         
         
+    def _restore_commit(self, state):
+        # the results of a commit are already registered, appending them would duplicate them
+        self.load_state_dict({**state, 'results': None})
+
     def revert(self, label):
         """
         Revert the model and optimizer to a previously commited state, 
@@ -1756,7 +1760,7 @@ class Trainer:
                 The key under which the model was commited
         """
         if label in self._commit:
-            self.load_state_dict(self._commit.pop(label))
+            self._restore_commit(self._commit.pop(label))
         else:
             print(f'commit point {label} not found')
     
@@ -1771,7 +1775,7 @@ class Trainer:
                 The key under which the model was commited
         """
         if label in self._commit:
-            self.load_state_dict(self._commit[label])
+            self._restore_commit(self._commit[label])
         else:
             print(f'commit point {label} not found')
 
@@ -2536,7 +2540,7 @@ class Trainer:
                                         
     def _check_save_highest(self):
         if self._conf_save_highest:
-            value = self._last_valid_metrics[self.metrics[1]]
+            value = self._last_valid_metrics[self.metrics[0].__name__]
             if self.highest_validmetric is None or value > self.highest_validmetric:
                 self.highest_validmetric = value
                 self.commit('highest')
@@ -2575,12 +2579,13 @@ class Trainer:
                 self.commit('earlystop')
             else:
                 if validloss < self._lastvalidation:
+                    self._lastvalidation = validloss
                     self._reportsnotimproved = 0
                     self.commit('earlystop')
                 else:
                     self._reportsnotimproved += 1
                     if self._reportsnotimproved >= self._conf_earlystop:
-                        self.purge('earlystop')
+                        self.checkout('earlystop')
                         try:
                             self.currentpbar.finish_fold()
                         except: pass
@@ -2588,7 +2593,7 @@ class Trainer:
                             if self._conf_earlystop == 1 or self._conf_earlystop == True:
                                 print(f'Early terminating because the validation loss has not improved the last cycle.')
                             else:
-                                print(f'Early terminating because the validation loss has not improved the last {earlystop} cycles.')
+                                print(f'Early terminating because the validation loss has not improved the last {self._conf_earlystop} cycles.')
                         self.terminated = True
         return self.terminated
 
