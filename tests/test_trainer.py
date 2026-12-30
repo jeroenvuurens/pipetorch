@@ -103,3 +103,8 @@ def test_no_warning_when_results_are_recorded(regression_db, kwargs):
         warnings.filterwarnings('error', message='No metrics are recorded')
         t.train(5, lr=(1e-3, 1e-2), pbar=False, **kwargs)
     assert len(t.evaluator.results) > 0
+
+
+def test_databunch_as_third_argument(regression_db):
+    t = Trainer(linear(), nn.MSELoss(), regression_db, gpu=False, silent=True)
+    assert t.databunch is regression_db

@@ -323,6 +323,8 @@ class Trainer:
         self.loss = loss
         self.random_state = random_state
         self.gpu = gpu
+        if db is None and valid_dl is None and hasattr(train_dl, 'valid_dl'):
+            db, train_dl = train_dl, None        # Trainer(model, loss, databunch)
         if db is not None:
             assert train_dl is None, 'You cannot use a databunch with train_dl'
             assert test_dl is None, 'You cannot use a databunch with test_dl'
