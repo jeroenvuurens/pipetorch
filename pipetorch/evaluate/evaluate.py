@@ -318,7 +318,8 @@ class Evaluator(ABC):
             { metric:value }
             A dictionary of values obtained over the cached metrics on the validation set
         """
-        r = self.metrics_optimum(*targets, direction=None, directions=None, validation=None, test=None, **select)
+        targets = self._resolve_targets(*targets)
+        r = self.metrics_optimum(*targets, direction=direction, directions=directions, validation=validation, test=test, **select)
         return [ r[t] for t in targets ]
     
     def _store_accumulated_metrics(self, metrics, annot={}, **userannot):
@@ -489,8 +490,9 @@ class Evaluator(ABC):
         elif type(select) is str:
             s = self.results[self.results.phase == select]
         elif type(select) is dict:
+            s = self.results
             for key, value in select.items():
-                s = self.results[self.results[key] == value]
+                s = s[s[key] == value]
         else:
             raise ValueError('Unknown type passed for select')
         for key, value in kwargs.items():

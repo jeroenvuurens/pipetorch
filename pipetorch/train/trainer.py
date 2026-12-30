@@ -2702,7 +2702,7 @@ class Trainer:
         m = len(self.metrics) + 1
         fig, ax = plt.subplots(nrows=1, ncols=m, figsize=(6 * m, 4))
         if title is not None:
-            fig.title(title)
+            fig.suptitle(title)
         for i, y in enumerate(['loss'] + self.metrics):
             self.validation_curve(y=y, x=x, series=series, select=select, xlabel=xlabel, label_prefix=label_prefix, fig=ax[i], **kwargs)
         
