@@ -1,4 +1,7 @@
 """The Trainer as it is used in the lesson notebooks."""
+import pickle
+from pathlib import Path
+
 import matplotlib.pyplot as plt
 import numpy as np
 import pandas as pd
@@ -75,6 +78,70 @@ def test_save_and_load(db, tmp_path):
     t.save(str(tmp_path), 'model')
     other = make(db)
     other.load(str(tmp_path), 'model')
+    torch.testing.assert_close(other.predict(db.valid_X), t.predict(db.valid_X))
+
+
+class Evil:
+    """Creates a file when it is unpickled: stands for any code in a downloaded file."""
+    def __init__(self, path):
+        self.path = path
+
+    def __reduce__(self):
+        return (Path.touch, (self.path,))
+
+
+def test_saved_files_contain_no_code(db, tmp_path):
+    t = make(db, metrics=[accuracy_score, f1_score])
+    t.train(3, lr=(1e-2, 1e-1), save_lowest=True)
+    t.save(str(tmp_path), 'model', optim=True)
+    file, = tmp_path.iterdir()
+    state = torch.load(file, weights_only=True)
+    assert state['metrics'] == ['accuracy_score', 'f1_score']
+    other = make(db, metrics=[accuracy_score, f1_score])
+    other.load(str(tmp_path), 'model')
+    assert other.optimum() == pytest.approx(t.optimum())
+
+
+@pytest.mark.parametrize('payload', ['metrics', 'label'])
+def test_code_in_a_file_is_not_run(db, tmp_path, payload):
+    t = make(db)
+    t.train(1, lr=0.01)
+    state = t.state_dict()
+    ran = tmp_path / 'ran'
+    if payload == 'metrics':
+        state['metrics'] = [pickle.dumps(Evil(ran))]
+        torch.save(state, tmp_path / 'model.train')
+        make(db).load_state_dict(torch.load(tmp_path / 'model.train', weights_only=True))
+    else:
+        state['label'] = Evil(ran)
+        torch.save(state, tmp_path / 'model.train')
+        t.list_models = lambda **kwargs: [tmp_path / 'model.train']
+        with pytest.raises(ValueError, match='trusted=True'):
+            t.load()
+    assert not ran.exists()
+
+
+def test_old_file_only_loads_when_trusted(db, tmp_path):
+    t = make(db)
+    t.train(1, lr=0.01)
+    old = t.state_dict()
+    old.update(model_params=np.array(old['model_params']), optimizer_class=torch.optim.AdamW,
+               metrics=[pickle.dumps(accuracy_score)])
+    torch.save(old, tmp_path / 'model.train')
+    other = make(db)
+    other.list_models = lambda **kwargs: [tmp_path / 'model.train']
+    with pytest.raises(ValueError, match='trusted=True'):
+        other.load()
+    other.load(trusted=True)
+    torch.testing.assert_close(other.predict(db.valid_X), t.predict(db.valid_X))
+
+
+def test_save_and_load_only_the_weights(db, tmp_path):
+    t = make(db)
+    t.train(2, lr=0.05)
+    t.save_model(str(tmp_path), filename='model')
+    other = make(db)   # an empty instance of the same model
+    other.load_model(str(tmp_path), filename='model')
     torch.testing.assert_close(other.predict(db.valid_X), t.predict(db.valid_X))
 
 

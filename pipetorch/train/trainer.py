@@ -49,6 +49,31 @@ def UniformLR(*args, **kwargs):
 def onecycle(optimizer, lr, steps):
     return OneCycleLR(optimizer, lr[1], total_steps=steps)
 
+def _plain(value):
+    """Converts numpy values to plain Python, so that the file can be loaded with weights_only."""
+    if isinstance(value, dict):
+        return { k: _plain(v) for k, v in value.items() }
+    if isinstance(value, (list, tuple)):
+        return type(value)(_plain(v) for v in value)
+    if isinstance(value, (np.ndarray, np.generic)):
+        return value.tolist()
+    return value
+
+def _optimizer_name(optimizer):
+    """The name of a torch.optim optimizer, or None for a custom one (which is not saved)."""
+    if optimizer is None or isinstance(optimizer, str):
+        return optimizer
+    name = getattr(optimizer, '__name__', None)
+    return name if getattr(torch.optim, str(name), None) is optimizer else None
+
+def _load_state_file(path, trusted):
+    try:
+        return torch.load(path, map_location='cpu', weights_only=not trusted)
+    except pickle.UnpicklingError:
+        raise ValueError(f'{path} contains more than weights, for instance because it was saved '
+                         'with an older version of PipeTorch. Loading it can run any code. Only if '
+                         'you trust where it comes from, use trusted=True.') from None
+
 class ordered_dl:
     def __init__(self, dl):
         self.dl = dl
@@ -1447,10 +1472,10 @@ class Trainer:
         for f in self.list_models(folder, hash=hash, filename=filename, extension='train'):
             Path(f).unlink()
     
-    def list_train(self, folder=None, hash=True, filename=None, extension='train'):
+    def list_train(self, folder=None, hash=True, filename=None, extension='train', trusted=False):
         r = []
         for f in self.list_models(folder, hash=hash, filename=filename, extension=extension):
-            data = torch.load(f, map_location='cpu', weights_only=False)
+            data = _load_state_file(f, trusted)
             r.append((f.parts[-1], data['label'], data['metrics'], data['epoch'], 
                      data['model_params'], data['validloss'], data['validmetric'],
                      data['lr'], data['weight_decay'], data['torch_version'],
@@ -1560,7 +1585,8 @@ class Trainer:
                 of the saved state but can allows to resume training in the exact same
                 state.
         """
-        metrics = [ pickle.dumps(f) for f in self.evaluator.metrics ]
+        # only names and plain values are saved, so that loading a file never runs code
+        metrics = [ f.__name__ for f in self.evaluator.metrics ]
         try:
             results = self.evaluator.results
             results = results[results.label == self.label]
@@ -1578,12 +1604,12 @@ class Trainer:
         # clone: .cpu() does not copy tensors that are already on the CPU
         model = { k: v.detach().cpu().clone() for k, v in self.model.state_dict().items() }
         opt = self.optimizer.state_dict() if optim else None
-        return {'model_params': self._model_params(),
+        return _plain({'model_params': self._model_params(),
                 'model': model,
-                'torch_version': torch.__version__,
+                'torch_version': str(torch.__version__),
                 'optimizer': opt, 
                 'epoch': self.epochid, 
-                'optimizer_class' : self._optimizer_class,
+                'optimizer_class' : _optimizer_name(self._optimizer_class),
                 'results': results,
                 'betas': self.betas, 
                 'weight_decay': self.weight_decay, 
@@ -1591,7 +1617,7 @@ class Trainer:
                 'label': self.label, 
                 'metrics': metrics,
                 'validloss': validloss,
-                'validmetric': validmetric}
+                'validmetric': validmetric})
         
     def load_model(self, folder=None, hash=False, filename=True, extension='torch'):
         """
@@ -1609,13 +1635,13 @@ class Trainer:
         files = self.list_models(folder=folder, hash=hash, filename=filename, extension=extension)
         assert len(files) > 0, 'No matching file found'
         assert len(files) < 2, f'Multiple matching files found, use filename= to distinguish between {files}'
-        data = torch.load(files[0])
+        data = torch.load(files[0], map_location='cpu', weights_only=True)
         try:
             self.model.load_state_dict(data)
         except:
             raise ValueError('Failed to load the data in the model, perhaps the model has changed?')
         
-    def load(self, folder=None, hash=False, filename=True, extension='train'):
+    def load(self, folder=None, hash=False, filename=True, extension='train', trusted=False):
         """
         Load a saved trainer state from file. 
         
@@ -1641,29 +1667,31 @@ class Trainer:
         files = self.list_models(folder=folder, hash=hash, filename=filename, extension=extension)
         assert len(files) > 0, 'No matching file found'
         assert len(files) < 2, 'Multiple matching files found, use filename='
-        # the state contains numpy arrays, which torch >= 2.6 only loads with weights_only=False.
-        # Only load files that you trust: loading such a file can execute code.
-        data = torch.load(files[0], map_location='cpu', weights_only=False)
-        self.load_state_dict(data)
+        self.load_state_dict(_load_state_file(files[0], trusted), trusted=trusted)
         
-    def load_state_dict(self, state):
-        metrics = []
-        for f in state['metrics']:
-            try:
-                metrics.append(pickle.loads(f))
-            except:
-                raise ValueError(f"Cannot load training session because the metric {f} is not defined")
-        assert (state['model_params'] == self._model_params()).all(), \
+    def load_state_dict(self, state, trusted=False):
+        # Files of older versions contain pickled metrics. Unpickling can run any code, so
+        # that only happens with trusted=True, otherwise the trainer keeps its own metrics.
+        metrics = None
+        if trusted and any(isinstance(f, bytes) for f in state['metrics']):
+            metrics = []
+            for f in state['metrics']:
+                try:
+                    metrics.append(pickle.loads(f))
+                except:
+                    raise ValueError(f"Cannot load training session because the metric {f} is not defined")
+        assert np.array_equal(state['model_params'], self._model_params()), \
             'The parameters shapes of the model do not match the parameter shapes of the stored file'
         self.model.load_state_dict(state['model'])
         self.epochid = int(math.ceil(state['epoch']))
         self.betas = state['betas']
         self.weight_decay = state['weight_decay']
         self.lr = state['lr']
-        self.optimizer=state['optimizer_class']
+        if state['optimizer_class'] is not None:
+            self.optimizer=state['optimizer_class']
         if state['optimizer'] is not None:
             self.optimizer.load_state_dict(state['optimizer'])
-        if type(self) is not CoTrainer:
+        if metrics is not None and type(self) is not CoTrainer:
             self.metrics = metrics
         if state['results']:
             results = pd.read_csv(StringIO(state['results']))
