@@ -78,7 +78,7 @@ def test_save_and_load(db, tmp_path):
     t.save(str(tmp_path), 'model')
     other = make(db)
     other.load(str(tmp_path), 'model')
-    torch.testing.assert_close(other.predict(db.valid_X), t.predict(db.valid_X))
+    torch.testing.assert_close(other.predict(db.valid_X).cpu(), t.predict(db.valid_X).cpu())
 
 
 class Evil:
@@ -133,7 +133,7 @@ def test_old_file_only_loads_when_trusted(db, tmp_path):
     with pytest.raises(ValueError, match='trusted=True'):
         other.load()
     other.load(trusted=True)
-    torch.testing.assert_close(other.predict(db.valid_X), t.predict(db.valid_X))
+    torch.testing.assert_close(other.predict(db.valid_X).cpu(), t.predict(db.valid_X).cpu())
 
 
 def test_save_and_load_only_the_weights(db, tmp_path):
@@ -142,7 +142,7 @@ def test_save_and_load_only_the_weights(db, tmp_path):
     t.save_model(str(tmp_path), filename='model')
     other = make(db)   # an empty instance of the same model
     other.load_model(str(tmp_path), filename='model')
-    torch.testing.assert_close(other.predict(db.valid_X), t.predict(db.valid_X))
+    torch.testing.assert_close(other.predict(db.valid_X).cpu(), t.predict(db.valid_X).cpu())
 
 
 def test_continue_training_after_loading_the_optimizer(db, tmp_path):
