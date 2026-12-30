@@ -125,3 +125,13 @@ def test_spread_cotraining_equals_training_alone(regression_db, monkeypatch, tmp
     for together, single in zip(lead.alltrainers, expected):
         for a, b in zip(together.model.parameters(), single.model.parameters()):
             torch.testing.assert_close(a.cpu(), b.cpu(), atol=1e-4, rtol=0)
+
+
+def test_plotting_leaves_the_trained_model_on_the_cpu(regression_db):
+    model = linear()
+    t = Trainer(model, nn.MSELoss(), db=regression_db, silent=True)
+    t.train(2, lr=0.1, pbar=False)
+    assert not model.weight.is_cuda
+    t.curves()
+    t.validation_curve()
+    assert not model.weight.is_cuda

@@ -569,7 +569,8 @@ class Trainer:
     @property
     def label(self):
         if self._label is None:
-            return self.model.__class__.__name__
+            # not self.model, that would move the model to the GPU
+            return self._model.__class__.__name__
         return self._label
     
     @label.setter
@@ -2702,11 +2703,11 @@ class Trainer:
        
     def curves(self, x='epoch', series='phase', select=None, xlabel = None, title=None, label_prefix=None, **kwargs):
         m = len(self.metrics) + 1
-        fig, ax = plt.subplots(nrows=1, ncols=m, figsize=(6 * m, 4))
+        fig, ax = plt.subplots(nrows=1, ncols=m, figsize=(6 * m, 4), squeeze=False)
         if title is not None:
             fig.suptitle(title)
         for i, y in enumerate(['loss'] + self.metrics):
-            self.validation_curve(y=y, x=x, series=series, select=select, xlabel=xlabel, label_prefix=label_prefix, fig=ax[i], **kwargs)
+            self.validation_curve(y=y, x=x, series=series, select=select, xlabel=xlabel, label_prefix=label_prefix, fig=ax[0, i], **kwargs)
         
     def freeze(self, last=-1):
         """
@@ -2860,7 +2861,7 @@ class Trainer:
         """
         if interactive:
             run_magic('matplotlib', 'notebook')
-        with tuner(self, exprange(lr[0], lr[1], steps), self.set_lr, label='lr', yscale='log', smooth=smooth, cache_valid=cache_valid, **kwargs) as t:
+        with tuner(self, exprange(lr[0], lr[1], steps), self.set_lr, xlabel='lr', yscale='log', smooth=smooth, cache_valid=cache_valid, **kwargs) as t:
             t.run()
         if interactive:
             run_magic('matplotlib', 'inline')
@@ -3063,7 +3064,7 @@ class CoTrainer(Trainer):
             if self._label is not None:
                 return self._label
         except: pass
-        return f"{self.model.__class__.__name__}_co{self.cotrainer_number}"
+        return f"{self._model.__class__.__name__}_co{self.cotrainer_number}"
         
     @label.setter
     def label(self, value):

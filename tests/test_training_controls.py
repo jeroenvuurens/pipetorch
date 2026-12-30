@@ -123,4 +123,4 @@ def test_learning_rate_finder_keeps_the_model(regression_db):
     before = t.model.weight.detach().clone()
     t.lr_find(lr=[1e-4, 1], steps=10)
     assert torch.equal(t.model.weight.detach(), before)
-    assert plt.gcf().axes
+    assert plt.gcf().axes[0].get_xlabel() == 'lr'

@@ -504,7 +504,7 @@ class Evaluator(ABC):
             yield g, self.results._copy_meta(d)
     
     def scatter_metric(self, x, y=None, series='phase', select=None, xlabel = None, ylabel = None, title=None, label_prefix='', label=None, fig=None, **kwargs):
-        y = y or self._metric_to_name(self.metrics[0])
+        y = y or (self._metric_to_name(self.metrics[0]) if self.metrics else 'loss')
         selection = self._select(select)
         selection = selection[selection.metric == y]
         ylabel = ylabel or y
@@ -514,7 +514,7 @@ class Evaluator(ABC):
             d.scatter(x, y='value', xlabel=xlabel, ylabel=y, title=title, label=g, fig=fig, **kwargs)
     
     def line_metric(self, x, y=None, series='phase', select=None, xlabel = None, ylabel = None, title=None, label_prefix='', label=None, fig=None, legendargs={}, **kwargs):
-        y = y or self._metric_to_name(self.metrics[0])
+        y = y or (self._metric_to_name(self.metrics[0]) if self.metrics else 'loss')
         selection = self._select(select)
         selection = selection[selection.metric == y]
         ylabel = ylabel or y

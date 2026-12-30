@@ -86,3 +86,13 @@ def test_loss_surface():
     model = LinearRegression()
     df.loss_surface(model, mean_squared_error, intersects=10)
     assert plt.gcf().axes[0].name == '3d'
+
+
+def test_curves_without_metrics(regression_db):
+    t = make(regression_db, metrics=[])
+    t.train(2, lr=0.1, pbar=False)
+    t.curves()
+    assert len(plt.gcf().axes) == 1
+    plt.figure()
+    t.validation_curve()
+    assert plt.gca().get_ylabel() == 'loss'
