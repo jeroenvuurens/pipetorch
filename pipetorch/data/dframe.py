@@ -1808,9 +1808,7 @@ class DFrame(pd.DataFrame, _DFrame):
 
         Returns: DFrame
         """
-        k = KaggleDataset(dataset, shared=shared)
-        if force:
-            k.remove_user()
+        k = KaggleDataset(dataset, shared=shared, force=force)
         train = k.read(train, **kwargs)
         if test is not None:
             test = k.read(test, **kwargs)

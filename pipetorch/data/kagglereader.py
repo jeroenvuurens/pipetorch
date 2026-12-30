@@ -2,11 +2,27 @@ from pathlib import Path
 import pandas as pd
 import shutil
 import os
+import tempfile
 from io import StringIO
 import pkgutil
 from zipfile import ZipFile
 from collections import Counter
-from pipetorch.helper import path_shared, path_user
+from pipetorch.helper import path_shared, path_user, path_tmp
+
+def _has_files(path):
+    """
+    Whether a folder contains at least one file that we can see. An empty or unreadable 
+    folder does not count as a cached dataset.
+    """
+    try:
+        return path.is_dir() and any(f.is_file() for f in path.rglob('*'))
+    except PermissionError:
+        return False
+
+def _open_to_all(path):
+    """Lets every user read a downloaded dataset, only the owner can change it."""
+    for p in [path, *path.rglob('*')]:
+        os.chmod(p, 0o755 if p.is_dir() else 0o644)
 
 def create_kaggle_authentication(username, key):
     """
@@ -57,9 +73,12 @@ class KaggleDataset():
     """
     Represents a Kaggle dataset that can be downloaded into a DataFrame. 
 
-    For faster downloads, the downloaded datasets are cached in the users notebooks/datasets folder. To save space
-    on the server, these downloaded datasets can be place in a shared notebooks/datasetsshared folder to share among users.
-    The download itself is done with the Kaggle library and a single csv file is imported with Pandas read_csv.
+    Downloaded datasets are stored so that they are only downloaded once. A dataset is looked up
+    in ~/notebooks/datasetsshared (shared between users) and then in ~/notebooks/datasets. When it
+    is not found, it is downloaded to:
+    - the shared folder, when you are allowed to write there,
+    - otherwise /tmp/pipetorch-datasets, where all users on the machine reuse it,
+    - ~/notebooks/datasets when there is no shared folder (e.g. on your own laptop).
 
     If the dataset is not cached, this functions requires a valid .kaggle/kaggle.json file, that you can 
     create manually or with the function `create_kaggle_authentication()`.
@@ -71,11 +90,11 @@ class KaggleDataset():
             Kaggle credentials must have accepted the competition rules on the Kaggle website.
 
         shared: Bool (True)
-            The datasets are by default cached in a notebooks/datasets folder. When shared=True, the reader will first
-            look in a shared notebooks/datasetsshared folder so that on a multi-user server, this allows to save storage space.
+            When False, only ~/notebooks/datasets is used.
 
         force: bool (False)
-            when True, a cached version in the user folder is removed
+            Download again, to replace an earlier download. A dataset in a shared folder that you
+            are not allowed to write is used as it is.
 
         ext: str (csv)
             this extension is used to only consider files with this extension, so that
@@ -85,13 +104,12 @@ class KaggleDataset():
     """
     def __init__(self, id, shared=True, force=False, ext='csv', **kwargs):
         self.id = id
-        self.shared = shared and not force
+        self.shared = shared
+        self.force = force
         self.competition = (id is None) or ('/' not in id)
         self.ext = ext
         self.kwargs = kwargs
         self.read_csv = {}
-        if force:
-            self.remove_user()
             
     def __repr__(self):
         return f'KaggleDataset({self.id})'
@@ -124,25 +142,72 @@ class KaggleDataset():
             return f'https://www.kaggle.com/datasets/{self.id}'
         
     @property
+    def path_tmp(self):
+        return path_tmp() / self.id.split('/')[-1]
+
+    @property
     def path(self):
         try:
             return self._path
-        except: pass
-        try:
-            self._path = self.path_kaggle
-            if self._path.exists():
-                return self._path
-        except: pass
-        try:
-            self._path = self.path_shared
-            if self.shared and self._path.exists():
-                return self._path
-        except: pass
-        self._path = self.path_user
-        if not self._path.exists():
-            self._download( self._path )
+        except AttributeError: pass
+        self._path = self._locate()
         return self._path
-            
+
+    def _locate(self):
+        """Returns the folder with the dataset, downloading it when needed."""
+        if self.path_kaggle.exists():
+            return self.path_kaggle
+        has_shared = self.shared and path_shared().is_dir()
+        may_write_shared = has_shared and os.access(path_shared(), os.W_OK)
+        if self.shared and _has_files(self.path_shared):
+            if self.force:
+                if may_write_shared:
+                    self._fetch(self.path_shared)
+                else:
+                    print(f'Using the shared copy of {self.id}, you cannot replace it')
+            return self.path_shared
+        if _has_files(self.path_user):
+            if self.force:
+                self._fetch(self.path_user)
+            return self.path_user
+        if may_write_shared:
+            target = self.path_shared
+        elif has_shared:
+            target = self.path_tmp
+        else:
+            target = self.path_user
+        if self.force or not _has_files(target):
+            self._fetch(target)
+        return target
+
+    def _fetch(self, target):
+        """
+        Downloads into a temporary folder next to the target and renames that when the 
+        download is complete, so that nobody sees half a dataset.
+        """
+        root = target.parent
+        if not root.is_dir():
+            root.mkdir(parents=True, exist_ok=True)
+            if root == path_tmp():
+                os.chmod(root, 0o1777)   # everyone may add datasets, only remove their own
+        staging = Path(tempfile.mkdtemp(prefix=f'.{target.name}-', dir=root))
+        try:
+            self._download(staging)
+            if not _has_files(staging):
+                raise ValueError(f'No files downloaded for {self.id}')
+            _open_to_all(staging)
+            try:
+                if target.exists():
+                    shutil.rmtree(target)
+                staging.rename(target)
+            except OSError:
+                # someone else owns the folder, or downloaded it at the same moment
+                if not _has_files(target):
+                    raise
+                print(f'Using the existing copy of {self.id} in {target}')
+        finally:
+            shutil.rmtree(staging, ignore_errors=True)
+
     def remove_user(self):
         try:
             shutil.rmtree(self.path_user)
@@ -152,15 +217,16 @@ class KaggleDataset():
         if self.competition:
             print(f'Downloading competition {self.id} from kaggle to {path}')
             self.api.competition_download_files(self.id, path=path)
-            self.unzip()
+            self.unzip(path)
         else:
             print(f'Downloading dataset {self.id} from kaggle to {path}')
             self.api.dataset_download_files(self.id, path=path, unzip=True)
                  
-    def unzip(self):
-        for zfile in list(self.path.glob('*.zip')):
+    def unzip(self, path=None):
+        path = path or self.path
+        for zfile in list(path.glob('*.zip')):
             zip = ZipFile(zfile)
-            zip.extractall(path=self.path)
+            zip.extractall(path=path)
             zfile.unlink()     
           
     @property

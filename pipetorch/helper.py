@@ -1,5 +1,6 @@
 from functools import wraps
 from pathlib import Path
+import tempfile
 
 def is_documented_by(original, replace={}):
     @wraps(original)
@@ -34,3 +35,11 @@ def path_shared(dataset=None):
         return Path.home() / 'notebooks' / 'datasetsshared' / dataset.split('/')[-1]    
     return Path.home() / 'notebooks' / 'datasetsshared'
 
+# for downloads of users who may not write in the shared folder, see KaggleDataset
+TMP_ROOT = Path('/tmp') if Path('/tmp').is_dir() else Path(tempfile.gettempdir())
+
+def path_tmp(dataset=None):
+    root = TMP_ROOT / 'pipetorch-datasets'
+    if dataset is not None:
+        return root / dataset.split('/')[-1]
+    return root

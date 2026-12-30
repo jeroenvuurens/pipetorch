@@ -87,7 +87,13 @@ class Transfer(DLModel):
             weights = 'DEFAULT'
         elif weights == False:
             weights = None
-        super().__init__(model(weights=weights))
+        try:
+            network = model(weights=weights)
+        except PermissionError:
+            # the weights are not shared yet and we may not add them there
+            os.environ['TORCH_HOME'] = str(path_user())
+            network = model(weights=weights)
+        super().__init__(network)
         out_features = out_features or output_nodes
         if out_features is not None:
             self.replace_final(out_features)
