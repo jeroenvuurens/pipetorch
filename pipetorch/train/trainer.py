@@ -2291,6 +2291,10 @@ class Trainer:
               pbar=pbar, targetloss=targetloss, targettrainloss=targettrainloss, 
               earlystop=earlystop, validate=validate, annotation=annotation, 
               test=test, gpu=gpu )
+        if epochs < self.report:
+            warnings.warn(f'No metrics are recorded: results are recorded every {self.report} epochs '
+                          f'(by default once per cycle), but you train {epochs}. Train at least '
+                          f'{self.report} epochs or pass report=1.', stacklevel=2)
         if halt_notebook is None:
             halt_notebook = self._halt_notebook
         cleanup = cleanup and not halt_notebook

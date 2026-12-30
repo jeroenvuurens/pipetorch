@@ -1,3 +1,5 @@
+import warnings
+
 import pytest
 import torch
 from torch import nn
@@ -86,3 +88,18 @@ def test_session_can_be_resumed_after_halting_the_notebook(regression_db, tmp_pa
     resumed.load()
     assert resumed.epochid == t.epochid
     assert (resumed.model.weight == t.model.weight).all()
+
+
+def test_warns_when_training_too_short_to_record_anything(regression_db):
+    t = make(regression_db)
+    with pytest.warns(UserWarning, match='No metrics are recorded'):
+        t.train(3, lr=(1e-3, 1e-2), cycle=5, pbar=False)
+
+
+@pytest.mark.parametrize('kwargs', [dict(cycle=5), dict(cycle=20, report=1), dict()])
+def test_no_warning_when_results_are_recorded(regression_db, kwargs):
+    t = make(regression_db)
+    with warnings.catch_warnings():
+        warnings.filterwarnings('error', message='No metrics are recorded')
+        t.train(5, lr=(1e-3, 1e-2), pbar=False, **kwargs)
+    assert len(t.evaluator.results) > 0
