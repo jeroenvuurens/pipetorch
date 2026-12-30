@@ -347,10 +347,9 @@ def meshgrid(gca=None, grid=600):
         gca = plt.gca()                                          # get current figure
     x_min, x_max = gca.get_xlim()                            # get axis limits for current figure
     y_min, y_max = gca.get_ylim()
-    stepx = (x_max - x_min) / grid                          # divide axis into grid*grid parts
-    stepy = (y_max - y_min) / grid 
-    xx, yy = np.meshgrid(np.arange(x_min, x_max, stepx),    # create a grid 600x600 for the image
-                         np.arange(y_min, y_max, stepy))
+    # linspace instead of arange, which can return grid+1 points through rounding
+    xx, yy = np.meshgrid(np.linspace(x_min, x_max, grid, endpoint=False),    # create a grid 600x600 for the image
+                         np.linspace(y_min, y_max, grid, endpoint=False))
     X = np.array(np.vstack([xx.ravel(), yy.ravel()])).T     # convert every grid cell into an input in X
     return X
 
@@ -388,8 +387,7 @@ def plot_boundaries(predict, pipeline=None, gca=None, levels=0.5, grid=600):
         gca = plt.gca()                                              # get current figure
 
     X = meshgrid(gca, grid=grid) 
-    if pipeline is not None:
-        X_transformed = pipeline(X)
+    X_transformed = X if pipeline is None else pipeline(X)
     boundaries = to_numpy(predict(X_transformed))                    # use our trained model to compute the likelihood P(y=1;X)
     boundaries.resize((grid, grid)) 
     gca.contour(X[:grid,0], X[::grid,1], boundaries, levels=levels)  # use contour to plot a line at P=0.5 which is the decision boundary
