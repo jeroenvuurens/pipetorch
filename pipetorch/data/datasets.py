@@ -109,4 +109,5 @@ def ag_news(language='basic_english', min_freq=1, collate='pad'):
     #return tc
 
 def bbc_news(language='basic_english', min_freq=1, collate='pad'):
-    return TextCollection.from_kaggle('yufengdev/bbc-fulltext-and-category', language=language, min_freq=min_freq).collate(collate)
+    # language and min_freq are no longer used, the tokenizer determines the vocabulary
+    return TextCollection.from_kaggle('yufengdev/bbc-fulltext-and-category').collate(collate)

@@ -3,54 +3,120 @@ from torch.utils.data import DataLoader, IterableDataset
 from torch.nn.utils.rnn import pad_sequence
 from torch.utils.data.dataset import random_split
 from .databunch import Databunch
-from .kagglereader import Kaggle
-from pipetorch.helper import path_shared, path_user
-import numpy as np
+from .kagglereader import KaggleDataset
 import torch
 import copy
+import warnings
+
+DEFAULT_TOKENIZER = 'distilbert-base-uncased'
+
+class Vocab:
+    """
+    The vocabulary of a Hugging Face tokenizer, with the methods that were used on the
+    vocabulary of torchtext.
+    """
+    def __init__(self, tokenizer):
+        self.tokenizer = tokenizer
+        self._special = { '<pad>': tokenizer.pad_token_id, '<unk>': tokenizer.unk_token_id }
+
+    def __len__(self):
+        return len(self.tokenizer)
+
+    def __getitem__(self, token):
+        if token in self._special:
+            return self._special[token]
+        return self.tokenizer.convert_tokens_to_ids(token)
+
+    def __contains__(self, token):
+        return token in self.tokenizer.get_vocab()
+
+    def __call__(self, tokens):
+        return self.lookup_indices(tokens)
+
+    def lookup_indices(self, tokens):
+        return self.tokenizer.convert_tokens_to_ids(list(tokens))
+
+    def lookup_tokens(self, ids):
+        return self.tokenizer.convert_ids_to_tokens([ int(i) for i in ids ])
+
+    def get_itos(self):
+        try:
+            return self._itos
+        except AttributeError:
+            self._itos = self.lookup_tokens(range(len(self)))
+            return self._itos
 
 class TextCollection:
     """
-    Setup an in memory text collection
-    
+    Setup an in memory text collection. The texts are split into tokens by a tokenizer of
+    Hugging Face, which also provides the vocabulary.
+
     Args:
         train: TextDataSet
         valid: TextDataSet (None)
         test: TextDataSet (None)
-        language: str ('basic_english')
-            the langage used by the tokenizer
-        min_freq: int (1)
-            the minimum document frequency for words to be added to the vocabulary
-        vocab: (None)
-            a vocabulary to use. If None, a new vocabulary will be made from the trainset
+        tokenizer: str or Hugging Face tokenizer ('distilbert-base-uncased')
+            the name of a tokenizer on Hugging Face, or a tokenizer that was already loaded
         labels: LabelSet (None)
             a set of labes to use. If None, a LabelSet is constructed from the train set
-        specials: tuple of str ('<unk>', 'pad')
-            special tokens that are added to the vocabulary. Most commonly, <unk> is used
-            for words that are not in the vocabulary and <pad> for making data points
-            the same size.
         collate: callable (None)
             a function to prepare a batch, for example by padding all sentences to equal
             length.
+        max_length: int (None)
+            when set, longer texts are cut off after this number of tokens
+
+    The arguments language, min_freq, vocab and specials of earlier versions are ignored:
+    the tokenizer determines the vocabulary.
     """
-    
-    def __init__(self, train, test=None, valid=None, language='basic_english', min_freq=1, vocab=None, 
-                 labels = None, specials=('<unk>', '<pad>'), collate=None):
-        self._vocab = vocab
+
+    def __init__(self, train, test=None, valid=None, language=None, min_freq=None, vocab=None,
+                 labels = None, specials=None, collate=None, tokenizer=None, max_length=None):
+        if language is not None or min_freq is not None or vocab is not None or specials is not None:
+            warnings.warn('language, min_freq, vocab and specials are ignored, the tokenizer '
+                          'determines the vocabulary')
         self.test = test
         self.train = train
         self.valid = valid
-        self.language = language
-        self.min_freq = min_freq
         self.labels = labels
-        self.specials = specials
+        self.max_length = max_length
+        self._tokenizer = DEFAULT_TOKENIZER if tokenizer is None else tokenizer
+        self._vocab = None
         self.__collate = collate
-    
+
+    @classmethod
+    def from_hf(cls, dataset, text_column='text', label_column='label', **kwargs):
+        """
+        Reads a TextCollection from a dataset on Hugging Face, using its train split and,
+        when present, its test and validation split.
+
+        Example:
+            TextCollection.from_hf('ag_news').split(0.05).collate('offset')
+
+        Arguments:
+            dataset: str or DatasetDict
+                the name of the dataset, or the result of datasets.load_dataset
+            text_column: str ('text')
+                the column that contains the texts
+            label_column: str ('label')
+                the column that contains the labels
+            **kwargs: see the TextCollection constructor, e.g. tokenizer or max_length
+
+        Returns: TextCollection
+        """
+        if isinstance(dataset, str):
+            from datasets import load_dataset
+            dataset = load_dataset(dataset)
+        def pairs(split):
+            if split not in dataset:
+                return None
+            return zip(dataset[split][label_column], dataset[split][text_column])
+        return cls.from_iter(pairs('train'), test_iter=pairs('test'),
+                             valid_iter=pairs('validation'), **kwargs)
+
     @classmethod
     def from_iter(cls, train_iter, test_iter=None, valid_iter=None, **kwargs):
         """
-        Reads a TextCollection from iterators. The most common use is from TorchText
-        DataSets.
+        Reads a TextCollection from iterators over (label, text) pairs.
         
         Arguments:
             train_iter: str
@@ -60,7 +126,7 @@ class TextCollection:
             valid_iter: str (None)
                 iterator that is used as the valid set, e.g. 'valid.csv'
             **kwargs: see the TextCollection constructor for additional arguments
-                      such as language, min_freq, vocab, labels, special, collate 
+                      such as tokenizer, max_length, labels, collate 
         Returns: TextCollection
         """
         train = TextDataSet.from_iter(train_iter)
@@ -88,7 +154,7 @@ class TextCollection:
             valid_filename: str (None)
                 the filename that is used as the valid set, e.g. 'valid.csv'
             **kwargs: see the TextCollection constructor for additional arguments
-                      such as language, min_freq, vocab, labels, special, collate 
+                      such as tokenizer, max_length, labels, collate 
         Returns: TextCollection
         """
         train = TextDataSet.from_csv(train_filename)
@@ -131,12 +197,10 @@ class TextCollection:
             force: bool (False)
                 when True, the dataset is always downloaded
             **kwargs: see the TextCollection constructor for additional arguments
-                      such as language, min_freq, vocab, labels, special, collate 
+                      such as tokenizer, max_length, labels, collate 
         Returns: TextCollection
         """
-        k = Kaggle(dataset, shared=shared)
-        if force:
-            k.remove_user()
+        k = KaggleDataset(dataset, shared=shared, force=force)
         train = k.file(train)
         if test is not None:
             test = k.file(test)
@@ -155,22 +219,12 @@ class TextCollection:
         'offset': a batch is a list of tokenids and a seperate list of offsets indicate where a new sentence starts.
         ...: a cusrom collation function
         
-        There are several options in TorchText to train with either padded of offset datasets.
         """
-        if collate == 'offset':
-            return OffsetTextCollection(self.train, test=self.test, valid=self.valid, 
-                    language=self.language, min_freq=self.min_freq, vocab=self._vocab, labels = self.labels, 
-                    specials=self.specials)
-        if collate == 'pad':
-            return PaddedTextCollection(self.train, test=self.test, valid=self.valid,  
-                    language=self.language, min_freq=self.min_freq, vocab=self._vocab, labels = self.labels, 
-                    specials=self.specials)
-        r = TextCollection(self.train, test=self.test, valid=self.valid, 
-                    language=self.language, min_freq=self.min_freq, vocab=self._vocab, labels = self.labels, 
-                    specials=self.specials)
-        r.__collate = collate
-        return r   
-    
+        cls = { 'offset': OffsetTextCollection, 'pad': PaddedTextCollection }.get(collate, TextCollection)
+        return cls(self.train, test=self.test, valid=self.valid, labels=self._labels,
+                   tokenizer=self._tokenizer, max_length=self.max_length,
+                   collate=None if isinstance(collate, str) else collate)
+
     def split(self, *perc, test_perc=None, valid_perc=None):
         """
         Creates out-of-sample test and valid sets.
@@ -185,105 +239,75 @@ class TextCollection:
             a shallow copy of this TextCollection that is configured to 
             split the data in a train, test and/or valid set
 
-        Note: you cannot resplit a textcollection that was already split, or if it has a fixed validation or test set.
+        Note: you cannot resplit a textcollection that was already split, or if it has a fixed validation set.
         """
         assert test_perc is None or self.test is None, 'You cannot specify a test_perc if a fixed test set is given'
         assert self.valid is None, 'You cannot resplit a text collection that was already split or that has a fixed validation set'
-        assert self.vocab_not_exists, 'You cannot split a text collection when a vocabulary is already built'
-        assert len(perc) < 2 or test_perc is None or valid_perc is None, 'Too many percentages'
         assert len(perc) < 3, 'Too many percentages'
-        if len(perc) > 0:
-            if test_perc is None:
-                if self.test:
-                    valid_perc = perc[0]
-                else:
-                    test_perc = perc[0]
-            else:
+        assert len(perc) < 2 or (test_perc is None and valid_perc is None), 'Too many percentages'
+        if len(perc) == 2:
+            test_perc, valid_perc = perc
+        elif len(perc) == 1:
+            if self.test is not None or test_perc is not None:
                 valid_perc = perc[0]
-            if len(perc) == 2:
-                test_perc, valid_perc = 1
-                
+            else:
+                test_perc = perc[0]
+
         r = copy.copy(self)
         test_count = 0 if test_perc is None else round(test_perc * len(r.train))
         valid_count = 0 if valid_perc is None else round(valid_perc * len(r.train))
         train_count = len(r.train) - test_count - valid_count
-        #print(len(r.train), train_count, valid_count, test_count)
-        #print(len(r.train), sum([train_count, valid_count, test_count]))
-        r.train, r.test, r.valid = random_split(r.train, [train_count, test_count, valid_count])
+        train, test, valid = random_split(r.train, [train_count, test_count, valid_count])
+        r.train = train
+        if test_count:
+            r.test = test
+        if valid_count:
+            r.valid = valid
         return r
-        
-    @property
-    def language(self):
-        return self._language
-        
-    @language.setter
-    def language(self, value):
-        assert self.vocab_not_exists, 'You cannot specify a language after the vocabulary was built'
-        if value is not None:
-            self._language = value
-            try:
-                del self._tokenizer
-                del self._vocab
-                del self._labels
-            except: pass
-        
-    @property
-    def min_freq(self):
-        return self._min_freq
-        
-    @min_freq.setter
-    def min_freq(self, value):
-        assert self.vocab_not_exists, 'You cannot specify a min_freq after the vocabulary was built'
-        if value is not None:
-            self._min_freq = value
-    
+
     @property
     def tokenizer(self):
         """
-        The tokenizer used to transform a text into a list of words/tokens.
+        The Hugging Face tokenizer that transforms a text into token ids.
         """
-        try:
-            return self._tokenizer
-        except:
-            from torchtext.data.utils import get_tokenizer
-            self._tokenizer = get_tokenizer(self.language)
-            return self._tokenizer
+        if isinstance(self._tokenizer, str):
+            from transformers import AutoTokenizer
+            self._tokenizer = AutoTokenizer.from_pretrained(self._tokenizer)
+        return self._tokenizer
 
     @tokenizer.setter
     def tokenizer(self, value):
-        assert self.vocab_not_exists, 'You cannot change the tokenizer after the vocabulary was built'
         self._tokenizer = value
-        
-    @property
-    def vocab_not_exists(self):
-        return self._vocab is None
-        
+        self._vocab = None
+
     @property
     def vocab(self):
         """
-        A (generated) PyTorch Vocab that maps all tokens in the training set to numbers.
+        The vocabulary of the tokenizer, that maps all tokens to numbers.
         """
         if self._vocab is None:
-            self._build_vocab()
+            self._vocab = Vocab(self.tokenizer)
         return self._vocab
-    
-    @vocab.setter
-    def vocab(self, value):
-        self._vocab = value
-    
+
     @property
     def labels(self):
         """
         Collection of groud truth labels for the TextCollection
         """
         if self._labels is None:
-            self._build_vocab()
+            self._labels = LabelSet(Counter( l for l, _ in self.train ))
         return self._labels
 
     @labels.setter
     def labels(self, value):
         self._labels = value
-            
+
+    @property
+    def _pad_id(self):
+        if self.tokenizer.pad_token_id is not None:
+            return self.tokenizer.pad_token_id
+        return self.tokenizer.eos_token_id
+
     def decode_sentence_index(self, words, index):
         """
         returns a list of tokens for the text at index in words.
@@ -295,27 +319,13 @@ class TextCollection:
         return self.vocab.lookup_tokens(list(tokenids))
 
     def encode_sentence(self, sentence):
-        # lookup_indices on vocab transforms List(str) -> List(int)
-        return self.vocab.lookup_indices(self.tokenizer(sentence))
-
-    def token_iterator(self, dataset):
         """
-        returns: iterator over lists of tokenids that represent the original sentences
-        may be overriden by subclassing TextCollection
+        returns the list of token ids for a text
         """
-        def yield_tokens(dataset):
-            for _, text in dataset:
-                yield self.tokenizer(text)
-        return yield_tokens(dataset)
-    
-    def _build_vocab(self):
-        from torchtext.vocab import build_vocab_from_iterator
+        return self.tokenizer(sentence, add_special_tokens=False, verbose=False,
+                              truncation=self.max_length is not None,
+                              max_length=self.max_length)['input_ids']
 
-        labels = Counter([ l for l, _ in self.train ])
-        self._vocab = build_vocab_from_iterator(self.token_iterator(self.train), specials=self.specials, special_first=True, min_freq=self.min_freq)
-        self._vocab.set_default_index(self._vocab['<unk>'])
-        self._labels = LabelSet(labels)
-        
     def to_databunch(self, batch_size=32, shuffle=True, balance=False, **kwargs):
         """
         Return: a databunch (object with a dataloader for the train, valid, (test) set)
@@ -330,46 +340,16 @@ class TextCollection:
         vocabulary through db.vocab.
         """
         r = copy.copy(self)
+        r.labels, r.vocab   # build these once, before the DataLoader starts workers
         db = Databunch(None, r.train, r.test, r.valid, batch_size=batch_size, test_batch_size=batch_size, shuffle=shuffle, balance=balance, collate=r._collate, **kwargs)
         db.textcollection = r
         db.vocab = r.vocab
-        if r._using_pretrained():
-            db.pretrained_embeddings = r.pretrained_embeddings
-            db.load_pretrained_embeddings_in_layer = r.load_pretrained_embeddings_in_layer
         return db
-    
-    def GloVe(self, name='6B', cache='/data/datasets', max_vectors=None):
-        """
-        Setup the use of pretrained GloVe embeddings. There are 4 sets available for download:
-        name (6B): 6B, 42B, 840B or twitter.27B
-        cache: shared folder to store downloaded embeddings. Do not change unless you know what you are doing
-        since embeddings take up a lot of storage.
-        max_vectors: use only the indicated number of vectors to save RAM. Since the tokens are sorted on frequency,
-        using only the n most frequently appearing tokens works well in most cases.
-        """
-        from torchtext.vocab import GloVe
-        r = copy.copy(self)
-        r._pretrained = GloVe
-        r._pretrained_params = {'name':name, 'cache':cache, 'max_vectors':max_vectors}
-        return r
-    
-    def _using_pretrained(self):
-        try:
-            self._pretrained
-            return True
-        except:
-            return False
-    
-    def pretrained_embeddings(self, dim):
-        assert self._using_pretrained(), 'Can only prepare a table of pretrained embeddings if you configure using GloVe'
-        self._pretrained_params['dim'] = dim
-        self._embeddings = self._pretrained(**self._pretrained_params).get_vecs_by_tokens(self.vocab.get_itos())
-        return self._embeddings
-    
-    def load_pretrained_embeddings_in_layer(self, layer):
-        dim = embedding_layer.embedding_dim
-        embedding_layer.weight.data = self.pretrained_embeddings(dim)              
-        
+
+    def GloVe(self, *args, **kwargs):
+        raise NotImplementedError('GloVe came with torchtext, which no longer exists. Load word '
+                                  'vectors from a .vec file instead.')
+
 class PaddedTextCollection(TextCollection):
     def _collate(self, batch):
         label_list, text_list = [], []
@@ -378,7 +358,7 @@ class PaddedTextCollection(TextCollection):
             processed_text = torch.tensor(self.encode_sentence(_text), dtype=torch.int64)
             text_list.append(processed_text)
         label_list = torch.tensor(label_list, dtype=torch.int64)
-        text_list = pad_sequence(text_list, batch_first=True, padding_value=self.vocab['<pad>'])
+        text_list = pad_sequence(text_list, batch_first=True, padding_value=self._pad_id)
         return text_list, label_list
 
     def decode_sentence_index(self, words, index):
@@ -411,7 +391,7 @@ class OffsetTextCollection(TextCollection):
 class LabelSet:
     def __init__(self, labels):
         self.labels = labels
-        self._itol = list(labels.keys())
+        self._itol = sorted(labels.keys())
         self._ltoi = {l:i for i, l in enumerate(self._itol)}
         
     def __getitem__(self, label):
