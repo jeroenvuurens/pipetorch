@@ -73,3 +73,16 @@ def test_multi_trains_with_default_gpu_setting_on_cpu(regression_db):
     lead.train(3, pbar=False)
     fast, slow = [t.metrics_optimum('loss')['loss'] for t in lead.alltrainers]
     assert fast < slow
+
+
+def test_session_can_be_resumed_after_halting_the_notebook(regression_db, tmp_path, monkeypatch, capsys):
+    monkeypatch.chdir(tmp_path)
+    halted = []
+    monkeypatch.setattr(Trainer, 'halt_notebook', staticmethod(lambda: halted.append(True)))
+    t = make(regression_db, lr=0.1)
+    t.train(2, pbar=False, halt_notebook=True)
+    assert halted and 'calling trainer.load()' in capsys.readouterr().out
+    resumed = make(regression_db, lr=0.1)
+    resumed.load()
+    assert resumed.epochid == t.epochid
+    assert (resumed.model.weight == t.model.weight).all()

@@ -2339,7 +2339,7 @@ class Trainer:
                 except: pass
             if halt_notebook:
                 print('Saving the/all trainer sessions to disk and halting the notebook to free up resources')
-                print('You can resume this session by instantiating a model and trainer, and calling trainer.load_trainer()')
+                print('You can resume this session by instantiating a model and trainer, and calling trainer.load()')
 
                 for t in self.alltrainers:
                     t.save()
